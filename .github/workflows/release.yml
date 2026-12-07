@@ -1,0 +1,101 @@
+name: Release Windows x64
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read version from Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $ver = $line.Matches.Groups[1].Value
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=v$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test
+
+      - name: Build release binary (Windows x64)
+        shell: pwsh
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows x64 release artifacts
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $dist = "dist"
+          $stage = "$dist\strata-ui-v$ver-windows-x64"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\strata-ui.exe" "$stage\strata-ui.exe"
+          Copy-Item "README.md" "$stage\README.md"
+          $zip = "$dist\strata-ui-v$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          Copy-Item "target\x86_64-pc-windows-msvc\release\strata-ui.exe" "$dist\strata-ui.exe" -Force
+
+          $hZip = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $hExe = (Get-FileHash "$dist\strata-ui.exe" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$hZip  strata-ui-v$ver-windows-x64.zip"
+            "$hExe  strata-ui.exe"
+          ) | Out-File -FilePath "$dist\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release (if tag does not exist yet)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; skipping release creation."
+            exit 0
+          }
+          $notes = @"
+          ## Strata-UI $tag (Windows x64)
+
+          Ultra-lightweight native Rust (``eframe``/``egui``) desktop companion for [Niko1221/Strata](https://github.com/Niko1221/Strata).
+
+          ### Highlights
+          - **Port 8081 & Strict Service Isolation:** Runs cleanly alongside Basalt (`8080`) on port `8081`, verifies `"service": "strata"` before attaching, and never stops non-Strata processes.
+          - **Native Streaming Chat + Web UI Link:** Built-in zero-WebView2 multi-turn SSE streaming chat with collapsible thinking blocks, system prompt, and temperature/max-token controls — plus a 1-click link to Strata's web chat UI.
+          - **Strata Sidebar & Stratigraphy Theme:** Emerald-mint (``#34D399``) palette with 1-click Dark/Light toggle, 3-bar geological brand mark, live Decode/Prefill sparklines, and layered **Strata Expert Heat Bands** (``/api/expert-heat``).
+          - **Live VRAM Lending (``/v1/vram``) & Quick Smoke Test:** Lend VRAM back to other apps without unloading Strata, plus run live ``tok/s`` prompt checks directly inside Monitor.
+          - **Full User Control + Auto-Attach:** Start any ``strata-*.json`` profile in integrated logs or a visible console window (zero hidden watchdogs), auto-attach to running or orphaned ``strata*.exe`` processes, and clean up stray instances cleanly.
+          - **Visual Profile & Flag Editor + Backups:** Tune ``--max-ctx``, ``--kv``, ``--chunk``, ``parallel``, ``effort``, ``thinking``, ``MTP``, ``STRATA_Q4_D_PDL``, and vision/model paths visually or via raw JSON, with timestamped Backup & Restore snapshots.
+          - **Smart Multi-File HF Bundle Downloader:** Automatically classifies ``MAIN`` / ``PLE`` / ``MTP`` / ``VISION`` files, downloads with HTTP range resume & SHA-256 verification, and generates ready-to-run Strata profiles.
+          - **Official or Fork Git + Source Builder:** Point to any existing Strata folder, clone official/fork repos + branches, run ``START-HERE.bat --update``, or compile ``engine/`` from source with CUDA 13 + VS 2022 + Ninja.
+
+          ### Platform Support
+          - **Included:** Windows x64 (``strata-ui-v$ver-windows-x64.zip`` / standalone ``strata-ui.exe``)
+          - **Planned next:** Windows ARM64, then Linux
+          "@
+          gh release create $tag `
+            "dist\strata-ui-v$ver-windows-x64.zip" `
+            "dist\strata-ui.exe" `
+            "dist\SHA256SUMS.txt" `
+            --target "${{ github.sha }}" `
+            --title "Strata-UI $tag (Windows x64)" `
+            --notes $notes
