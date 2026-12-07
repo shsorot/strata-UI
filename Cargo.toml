@@ -1,0 +1,22 @@
+[package]
+name = "strata-ui"
+version = "1.0.0"
+edition = "2021"
+description = "Ultra-lightweight native Rust control, monitor, source builder, and Hugging Face bundle manager for Niko1221/Strata"
+license = "MIT"
+repository = "https://github.com/shsorot/strata-UI"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+chrono = "0.4"
+rfd = "0.15"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
