@@ -732,7 +732,7 @@ impl ProcessManager {
             let ts = Local::now().format("%H:%M:%S");
             *status.lock().unwrap() = "Running Strata updater...".into();
             push_log(&logs, format!("[{ts}] === START-HERE.bat --update ==="), 1500);
-            let res = spawn_and_stream(&root, "cmd", &["/C", "START-HERE.bat --update"], &pid_arc, &logs);
+            let res = spawn_and_stream(&root, "cmd", &["/D", "/C", "call", "START-HERE.bat", "--update"], &pid_arc, &logs);
             *status.lock().unwrap() = match res {
                 Ok(0) => "Strata update complete".into(),
                 Ok(c) => format!("Strata update exited {c}"),
@@ -788,22 +788,53 @@ impl ProcessManager {
                 return;
             };
             let ninja_dir = detect_ninja().and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            let path_prepend = match ninja_dir {
-                Some(nd) => format!("set \"PATH={};{}\\bin;%PATH%\"", nd.display(), cuda13.display()),
-                None => format!("set \"PATH={}\\bin;%PATH%\"", cuda13.display()),
-            };
+            let cmake_dir = ninja_dir
+                .as_ref()
+                .and_then(|nd| nd.parent())
+                .map(|p| p.join("CMake").join("bin"))
+                .filter(|p| p.join("cmake.exe").exists());
+
+            let mut extra_paths: Vec<String> = Vec::new();
+            if let Some(cd) = &cmake_dir {
+                extra_paths.push(cd.display().to_string());
+            }
+            if let Some(nd) = &ninja_dir {
+                extra_paths.push(nd.display().to_string());
+            }
+            extra_paths.push(format!("{}\\bin", cuda13.display()));
 
             *status.lock().unwrap() = "Building Strata engine from source...".into();
             push_log(&logs, format!("=== Building {} with CUDA {} ===", engine_dir.display(), cuda13.display()), 1500);
-            let cmd_line = format!(
-                "call \"{}\" >nul && {} && set \"CUDA_PATH={}\" && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=\"{}\" -DCMAKE_CUDA_COMPILER=\"{}\\bin\\nvcc.exe\" && cmake --build build",
+
+            // Write a clean temporary .bat file to avoid Rust's cmd /C embedded-quote escaping (\"...)
+            let bat_path = std::env::temp_dir().join(format!("strata-ui-build-{}.bat", std::process::id()));
+            let bat_body = format!(
+                "@echo off\r\n\
+                 setlocal\r\n\
+                 call \"{}\" >nul\r\n\
+                 if errorlevel 1 exit /b 1\r\n\
+                 set \"PATH={};%PATH%\"\r\n\
+                 set \"CUDA_PATH={}\"\r\n\
+                 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=\"{}\" -DCMAKE_CUDA_COMPILER=\"{}\\bin\\nvcc.exe\"\r\n\
+                 if errorlevel 1 exit /b 1\r\n\
+                 cmake --build build\r\n\
+                 exit /b %ERRORLEVEL%\r\n",
                 vcvars.display(),
-                path_prepend,
+                extra_paths.join(";"),
                 cuda13.display(),
                 cuda13.display(),
                 cuda13.display()
             );
-            let res = spawn_and_stream(&engine_dir, "cmd", &["/C", &cmd_line], &pid_arc, &logs);
+            if let Err(e) = std::fs::write(&bat_path, bat_body) {
+                push_log(&logs, format!("ERROR: Failed to write temp build script: {e}"), 1500);
+                *status.lock().unwrap() = format!("Temp script error: {e}");
+                pid_arc.store(0, Ordering::SeqCst);
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
+            let bat_str = bat_path.to_string_lossy().to_string();
+            let res = spawn_and_stream(&engine_dir, "cmd", &["/D", "/C", "call", &bat_str], &pid_arc, &logs);
+            let _ = std::fs::remove_file(&bat_path);
             *status.lock().unwrap() = match res {
                 Ok(0) => {
                     push_log(&logs, "=== Strata engine build succeeded! ===".into(), 1500);
