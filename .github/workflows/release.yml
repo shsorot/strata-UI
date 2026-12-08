@@ -78,15 +78,18 @@ jobs:
 
           Ultra-lightweight native Rust (``eframe``/``egui``) desktop companion for [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
-          ### Highlights
-          - **Port 8081 & Strict Service Isolation:** Runs cleanly alongside Basalt (`8080`) on port `8081`, verifies `"service": "strata"` before attaching, and never stops non-Strata processes.
-          - **Native Streaming Chat + Web UI Link:** Built-in zero-WebView2 multi-turn SSE streaming chat with collapsible thinking blocks, system prompt, and temperature/max-token controls — plus a 1-click link to Strata's web chat UI.
-          - **Strata Sidebar & Stratigraphy Theme:** Emerald-mint (``#34D399``) palette with 1-click Dark/Light toggle, 3-bar geological brand mark, live Decode/Prefill sparklines, and layered **Strata Expert Heat Bands** (``/api/expert-heat``).
-          - **Live VRAM Lending (``/v1/vram``) & Quick Smoke Test:** Lend VRAM back to other apps without unloading Strata, plus run live ``tok/s`` prompt checks directly inside Monitor.
-          - **Full User Control + Auto-Attach:** Start any ``strata-*.json`` profile in integrated logs or a visible console window (zero hidden watchdogs), auto-attach to running or orphaned ``strata*.exe`` processes, and clean up stray instances cleanly.
-          - **Visual Profile & Flag Editor + Backups:** Tune ``--max-ctx``, ``--kv``, ``--chunk``, ``parallel``, ``effort``, ``thinking``, ``MTP``, ``STRATA_Q4_D_PDL``, and vision/model paths visually or via raw JSON, with timestamped Backup & Restore snapshots.
-          - **Smart Multi-File HF Bundle Downloader:** Automatically classifies ``MAIN`` / ``PLE`` / ``MTP`` / ``VISION`` files, downloads with HTTP range resume & SHA-256 verification, and generates ready-to-run Strata profiles.
-          - **Official or Fork Git + Source Builder:** Point to any existing Strata folder, clone official/fork repos + branches, run ``START-HERE.bat --update``, or compile ``engine/`` from source with CUDA 13 + VS 2022 + Ninja.
+          ### What's New in $tag
+          - **Resizable Left Sidebar & Layout Fix:** Draggable left pane (``190–420 px``, default ``256 px``), fluid nav buttons, and clean text truncation across the profile picker, status pills, and sidebar labels (fixes the unpainted gap caused by long profile names).
+          - **Unique Strata Icon:** Embedded multi-resolution Windows ``.ico`` (16–256 px) + runtime window icon featuring a custom 3-bar emerald stratigraphy mark.
+          - **Win32 Process-Tree Ancestry & Strict Isolation:** Prevents child worker processes from appearing as false orphans, verifies ``"service": "strata"`` before attaching, and auto-syncs away from legacy port ``8080`` so Strata (``8081``) and Basalt (``8080``) never interfere.
+          - **Null-Safe & HTTP 503 Status Handling:** Gracefully parses explicit JSON ``null`` telemetry fields and HTTP ``503`` startup payloads.
+          - **Windows Source Builder & Updater Fix:** Executes VS 2022 ``vcvars64.bat``, CMake, Ninja, and CUDA 13.x through a clean temporary ``.bat`` script (fixing ``cmd /C`` quote-escaping failures).
+
+          ### Core Features
+          - **Native Streaming Chat + Web UI Link:** Zero-WebView2 multi-turn SSE streaming chat with collapsible thinking blocks, system prompt, and sampling controls, plus a 1-click link to Strata's web UI.
+          - **Live Telemetry & VRAM Lending:** Decode/Prefill sparklines, **Strata Expert Heat Bands** (``/api/expert-heat``), live **VRAM Lending** (``/v1/vram``), and quick ``tok/s`` smoke testing.
+          - **Visual Profile & Flag Editor + Backups:** Edit ``strata-*.json`` profiles visually or as raw JSON with timestamped Backup & Restore snapshots.
+          - **Smart Multi-File HF Bundle Downloader:** Classifies ``MAIN`` / ``PLE`` / ``MTP`` / ``VISION`` files with HTTP range resume, SHA-256 verification, and 1-click profile creation.
 
           ### Platform Support
           - **Included:** Windows x64 (``strata-ui-v$ver-windows-x64.zip`` / standalone ``strata-ui.exe``)

@@ -223,6 +223,7 @@ impl StrataUiApp {
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snap: &TelemetryState, pal: Palette) {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         // Brand lockup
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -242,6 +243,7 @@ impl StrataUiApp {
         ui.add_space(10.0);
 
         // Active profile picker
+        let avail_w = ui.available_width().max(140.0);
         ui.label(RichText::new("ACTIVE PROFILE").monospace().size(10.5).strong().color(pal.ink_muted));
         let cur_label = self
             .profiles
@@ -249,9 +251,10 @@ impl StrataUiApp {
             .find(|p| p.filename == self.prefs.selected_profile)
             .map(|p| p.model_name.clone())
             .unwrap_or_else(|| "No profile found".into());
-        egui::ComboBox::from_id_salt("sidebar_profile_picker")
-            .selected_text(RichText::new(cur_label).monospace().size(11.5).color(pal.ink))
-            .width(190.0)
+        let combo_resp = egui::ComboBox::from_id_salt("sidebar_profile_picker")
+            .selected_text(RichText::new(&cur_label).monospace().size(11.5).color(pal.ink))
+            .width(avail_w)
+            .truncate()
             .show_ui(ui, |ui| {
                 let list = self.profiles.clone();
                 for p in list {
@@ -266,6 +269,7 @@ impl StrataUiApp {
                     }
                 }
             });
+        combo_resp.response.on_hover_text(&cur_label);
 
         ui.add_space(8.0);
 
@@ -295,7 +299,7 @@ impl StrataUiApp {
                 save_prefs(&self.prefs);
             }
         } else {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if pill_button(ui, "Stop Strata", pal.danger, false, pal).clicked() {
                     self.proc_mgr.stop_strata(self.server_port());
                     self.notify("Stopped Strata (VRAM freed).", pal.warn);
@@ -350,7 +354,8 @@ impl StrataUiApp {
                 .fill(bg)
                 .stroke(stroke)
                 .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(192.0, 32.0));
+                .truncate()
+                .min_size(Vec2::new(avail_w, 32.0));
             if ui.add(btn).clicked() {
                 self.page = p;
                 if p == Page::HfBundles && !self.hf_loaded {
@@ -367,7 +372,7 @@ impl StrataUiApp {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(6.0);
             let host = self.prefs.server_url.trim_start_matches("http://").trim_start_matches("https://");
-            ui.label(RichText::new(host).monospace().size(11.0).color(pal.ink_muted));
+            ui.add(egui::Label::new(RichText::new(host).monospace().size(11.0).color(pal.ink_muted)).truncate());
             ui.add_space(4.0);
             let theme_lbl = if self.prefs.dark_mode { "Switch to Light Theme" } else { "Switch to Dark Theme" };
             if ui.button(RichText::new(theme_lbl).size(11.5).color(pal.ink_soft)).clicked() {
@@ -1458,8 +1463,9 @@ impl eframe::App for StrataUiApp {
         let snap = self.telemetry.lock().unwrap().clone();
 
         egui::SidePanel::left("strata_sidebar")
-            .resizable(false)
-            .exact_width(216.0)
+            .resizable(true)
+            .default_width(256.0)
+            .width_range(190.0..=420.0)
             .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(12, 10)).stroke(Stroke::new(1.0_f32, pal.line_soft)))
             .show(ctx, |ui| self.render_sidebar(ctx, ui, &snap, pal));
 

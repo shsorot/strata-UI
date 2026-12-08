@@ -228,6 +228,7 @@ impl HfManager {
                         })
                         .collect();
                     files.sort_by(|a, b| a.filename.cmp(&b.filename));
+                    // Auto-select companions (PLE, MTP, Vision) + first Compact/Main pack for 1-click bundle UX
                     let mut picked_main = false;
                     for f in &mut files {
                         match f.role {
@@ -452,6 +453,6 @@ fn download_one(
     if final_path.exists() {
         fs::remove_file(&final_path).map_err(|e| e.to_string())?;
     }
-    fs::rename(&part_path, &final_path).map_err(|e| format!("Rename failed: {e}"))?;
+    fs::rename(&part_path, &final_path).map_err(|e| e.to_string())?;
     Ok(final_path)
 }

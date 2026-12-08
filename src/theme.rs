@@ -165,7 +165,7 @@ pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(label).monospace().size(11.5).strong().color(color));
+            ui.add(egui::Label::new(egui::RichText::new(label).monospace().size(11.5).strong().color(color)).truncate());
         });
 }
 
