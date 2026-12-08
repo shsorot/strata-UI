@@ -3,6 +3,7 @@
 mod api;
 mod config_mgr;
 mod hf;
+mod icon_art;
 mod process;
 mod theme;
 
@@ -1575,9 +1576,15 @@ fn compute_badge(snap: &TelemetryState, managed: bool, attached_pid: u32, pal: P
 }
 
 fn main() -> eframe::Result<()> {
+    let icon = egui::IconData {
+        rgba: icon_art::render_rgba(64),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(concat!("Strata Control v", env!("CARGO_PKG_VERSION")))
+            .with_icon(Arc::new(icon))
             .with_inner_size([1200.0, 770.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
