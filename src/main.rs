@@ -101,14 +101,23 @@ impl StrataUiApp {
 
         let mut prefs = prefs;
         prefs.selected_profile = selected;
+        // Keep server_url synced with the selected profile's port (e.g. 8081) so legacy prefs on 8080 never collide with Basalt
+        if let Some(sel_prof) = profiles.iter().find(|p| p.filename == prefs.selected_profile) {
+            let cur_port = parse_port(&prefs.server_url);
+            if cur_port == 8080 && sel_prof.port != 8080 {
+                prefs.server_url = format!("http://127.0.0.1:{}", sel_prof.port);
+                save_prefs(&prefs);
+            }
+        }
         let port = parse_port(&prefs.server_url);
         let base_url_shared = Arc::new(Mutex::new(prefs.server_url.clone()));
         let port_shared = Arc::new(Mutex::new(port));
         let telemetry = Arc::new(Mutex::new(TelemetryState::default()));
-        spawn_poller(base_url_shared.clone(), telemetry.clone());
+        let service_verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawn_poller(base_url_shared.clone(), telemetry.clone(), service_verified.clone());
 
         let proc_mgr = ProcessManager::default();
-        proc_mgr.spawn_instance_scanner(port_shared.clone());
+        proc_mgr.spawn_instance_scanner(port_shared.clone(), service_verified);
         proc_mgr.refresh_git_and_toolchain(root.clone(), false);
 
         let backups = list_backups(&root);
@@ -580,7 +589,7 @@ impl StrataUiApp {
             ui.columns(2, |cols| {
                 let instances = self.proc_mgr.detected_instances.lock().unwrap().clone();
                 let attached_pid = self.proc_mgr.attached_pid.load(Ordering::SeqCst);
-                let orphans = instances.iter().filter(|i| !i.is_managed).count();
+                let orphans = instances.iter().filter(|i| i.is_orphan()).count();
 
                 cols[0].group(|ui| {
                     ui.horizontal(|ui| {
@@ -599,9 +608,9 @@ impl StrataUiApp {
                     } else {
                         for inst in &instances {
                             let (role, col) = if inst.is_managed {
-                                ("Managed", pal.accent_text)
-                            } else if inst.pid == attached_pid {
-                                ("Attached", pal.warn)
+                                (if inst.is_port_listener { "Managed" } else { "Managed (Engine)" }, pal.accent_text)
+                            } else if inst.is_attached_tree {
+                                (if inst.pid == attached_pid { "Attached" } else { "Attached (Engine)" }, pal.info)
                             } else {
                                 ("Orphan", pal.danger)
                             };
@@ -617,7 +626,7 @@ impl StrataUiApp {
                                     if ui.small_button(RichText::new("Kill").color(pal.danger)).clicked() {
                                         self.proc_mgr.kill_specific_pid(inst.pid);
                                     }
-                                    if !inst.is_managed && inst.pid != attached_pid {
+                                    if inst.is_orphan() {
                                         if ui.small_button("Attach").clicked() {
                                             self.proc_mgr.attach_to_pid(inst.pid);
                                         }

@@ -250,7 +250,12 @@ impl Default for TelemetryState {
     }
 }
 
-pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryState>>) {
+pub fn spawn_poller(
+    base_url: Arc<Mutex<String>>,
+    state: Arc<Mutex<TelemetryState>>,
+    service_verified: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
     thread::spawn(move || {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_millis(2500))
@@ -272,6 +277,7 @@ pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryStat
                         .unwrap_or("");
                     // Strict identity guard: never attach to Basalt or any non-Strata server sharing a port!
                     if !svc_name.eq_ignore_ascii_case("strata") {
+                        service_verified.store(false, Ordering::SeqCst);
                         let mut st = state.lock().unwrap();
                         st.online = false;
                         st.foreign_service = Some(if svc_name.is_empty() {
@@ -286,6 +292,7 @@ pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryStat
                         continue;
                     }
 
+                    service_verified.store(true, Ordering::SeqCst);
                     let metrics = client
                         .get(format!("{url}/metrics"))
                         .send()
@@ -340,6 +347,7 @@ pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryStat
                         .and_then(|v| v.get("service"))
                         .and_then(|s| s.as_str());
                     let is_strata = health_svc.map(|s| s.eq_ignore_ascii_case("strata")).unwrap_or(false);
+                    service_verified.store(is_strata, Ordering::SeqCst);
                     let mut st = state.lock().unwrap();
                     st.online = is_strata;
                     st.foreign_service = if !is_strata {
