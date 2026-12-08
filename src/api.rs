@@ -1,64 +1,77 @@
 #![allow(dead_code)]
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GpuInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub used_mib: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub total_mib: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub util_pct: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub temp_c: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub power_w: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RamInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub used_gib: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub total_gib: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MachineInfo {
+    #[serde(default)]
     pub gpu: Option<GpuInfo>,
+    #[serde(default)]
     pub ram: Option<RamInfo>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LastTimings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub cache_n: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt_n: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt_ms: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt_per_second: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub predicted_n: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub predicted_ms: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub predicted_per_second: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VramControlStatus {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub elastic: bool,
+    #[serde(default)]
     pub pending: Option<u64>,
+    #[serde(default)]
     pub applied: Option<u64>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -68,9 +81,9 @@ pub struct V1Status {
     pub service: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub loaded: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub loading: bool,
     #[serde(default)]
     pub engine: Option<String>,
@@ -269,22 +282,26 @@ pub fn spawn_poller(
             let status_res = client.get(format!("{url}/v1/status")).send();
 
             match status_res {
-                Ok(resp) if resp.status().is_success() => {
-                    let parsed_status = resp.json::<V1Status>().ok();
-                    let svc_name = parsed_status
+                Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 503 => {
+                    let is_starting_503 = resp.status().as_u16() == 503;
+                    let raw_val = resp.json::<serde_json::Value>().ok();
+                    let svc_name = raw_val
                         .as_ref()
-                        .and_then(|s| s.service.as_deref())
+                        .and_then(|v| v.get("service"))
+                        .and_then(|s| s.as_str())
                         .unwrap_or("");
                     // Strict identity guard: never attach to Basalt or any non-Strata server sharing a port!
                     if !svc_name.eq_ignore_ascii_case("strata") {
                         service_verified.store(false, Ordering::SeqCst);
                         let mut st = state.lock().unwrap();
                         st.online = false;
-                        st.foreign_service = Some(if svc_name.is_empty() {
-                            "non-Strata server".into()
+                        st.foreign_service = if !svc_name.is_empty() {
+                            Some(svc_name.to_string())
+                        } else if !is_starting_503 {
+                            Some("non-Strata server".into())
                         } else {
-                            svc_name.to_string()
-                        });
+                            None
+                        };
                         st.status = None;
                         st.metrics = None;
                         st.slots.clear();
@@ -293,6 +310,23 @@ pub fn spawn_poller(
                     }
 
                     service_verified.store(true, Ordering::SeqCst);
+                    let parsed_status = raw_val
+                        .and_then(|v| serde_json::from_value::<V1Status>(v).ok())
+                        .or_else(|| {
+                            Some(V1Status {
+                                service: Some("strata".into()),
+                                loading: is_starting_503,
+                                ..Default::default()
+                            })
+                        });
+                    if is_starting_503 {
+                        let mut st = state.lock().unwrap();
+                        st.online = true;
+                        st.foreign_service = None;
+                        st.status = parsed_status;
+                        thread::sleep(Duration::from_millis(1000));
+                        continue;
+                    }
                     let metrics = client
                         .get(format!("{url}/metrics"))
                         .send()
