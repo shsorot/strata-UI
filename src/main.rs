@@ -2711,6 +2711,13 @@ impl StrataUiApp {
                 if ch {
                     save_prefs(&self.prefs);
                 }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Stored locally at: {}", config_mgr::prefs_path().display()))
+                        .monospace()
+                        .size(10.5)
+                        .color(pal.ink_muted),
+                );
             });
 
             cols[1].group(|ui| {

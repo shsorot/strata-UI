@@ -1277,6 +1277,6 @@ mod tests {
             "STRATA_ENABLE_CUDA:BOOL=ON\nSTRATA_BUILD_TESTS:BOOL=OFF\nCUDAToolkit_ROOT:PATH=C:/Program Files/CUDA\n",
             true
         ));
-        assert_eq!(to_cmake_path(Path::new(r"F:\Strata\engine")), "F:/Strata/engine");
+        assert_eq!(to_cmake_path(Path::new(r"C:\Strata\engine")), "C:/Strata/engine");
     }
 }

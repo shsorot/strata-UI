@@ -71,10 +71,15 @@ pub fn detect_default_strata_root() -> PathBuf {
             }
         }
     }
-    if Path::new(r"F:\Strata").exists() {
-        return PathBuf::from(r"F:\Strata");
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("terminal").join("serve").join("server.py").exists()
+            || cwd.join("START-HERE.bat").exists()
+        {
+            return cwd;
+        }
+        return cwd;
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    PathBuf::from(".")
 }
 
 pub fn detect_default_models_dir(root: &Path) -> PathBuf {
@@ -84,31 +89,103 @@ pub fn detect_default_models_dir(root: &Path) -> PathBuf {
             return sibling;
         }
     }
-    if Path::new(r"F:\Strata-data\models").exists() {
-        return PathBuf::from(r"F:\Strata-data\models");
-    }
     root.join("models")
 }
 
+fn legacy_portable_prefs_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("strata-ui-prefs.json")))
+}
+
+/// User-local machine settings path:
+/// - Windows: `%LOCALAPPDATA%\Strata-UI\strata-ui-prefs.json`
+/// - macOS:   `~/Library/Application Support/Strata-UI/strata-ui-prefs.json`
+/// - Linux:   `$XDG_CONFIG_HOME/strata-ui/strata-ui-prefs.json` or `~/.config/strata-ui/strata-ui-prefs.json`
 pub fn prefs_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("strata-ui-prefs.json");
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("Strata-UI").join("strata-ui-prefs.json");
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join("Strata-UI").join("strata-ui-prefs.json");
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join("AppData")
+                    .join("Local")
+                    .join("Strata-UI")
+                    .join("strata-ui-prefs.json");
+            }
         }
     }
-    PathBuf::from("strata-ui-prefs.json")
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Strata-UI")
+                    .join("strata-ui-prefs.json");
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("strata-ui").join("strata-ui-prefs.json");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join("strata-ui")
+                    .join("strata-ui-prefs.json");
+            }
+        }
+    }
+    legacy_portable_prefs_path().unwrap_or_else(|| PathBuf::from("strata-ui-prefs.json"))
 }
 
 pub fn load_prefs() -> UiPrefs {
-    fs::read_to_string(prefs_path())
+    let primary = prefs_path();
+    if let Some(p) = fs::read_to_string(&primary)
         .ok()
         .and_then(|s| serde_json::from_str::<UiPrefs>(&s).ok())
-        .unwrap_or_default()
+    {
+        return p;
+    }
+    // One-time seamless migration if a legacy portable strata-ui-prefs.json sits beside the exe
+    if let Some(legacy) = legacy_portable_prefs_path() {
+        if legacy != primary {
+            if let Some(p) = fs::read_to_string(&legacy)
+                .ok()
+                .and_then(|s| serde_json::from_str::<UiPrefs>(&s).ok())
+            {
+                save_prefs(&p);
+                return p;
+            }
+        }
+    }
+    UiPrefs::default()
 }
 
 pub fn save_prefs(prefs: &UiPrefs) {
+    let path = prefs_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     if let Ok(s) = serde_json::to_string_pretty(prefs) {
-        let _ = fs::write(prefs_path(), s);
+        let _ = fs::write(&path, s);
     }
 }
 
@@ -726,14 +803,15 @@ mod tests {
     #[test]
     fn profile_flags_and_backup_roundtrip() {
         let root = temp_root("flags");
+        let models = root.join("models");
         let p = create_profile_from_bundle(
             &root,
             "qwen4-compact",
-            Path::new(r"F:\Strata-data\models\main.strata"),
-            Some(Path::new(r"F:\Strata-data\models\ple.gguf")),
-            Some(Path::new(r"F:\Strata-data\models\mtp.strata")),
-            Some(Path::new(r"F:\Strata-data\models\vision.strata")),
-            8080,
+            &models.join("main.strata"),
+            Some(&models.join("ple.gguf")),
+            Some(&models.join("mtp.strata")),
+            Some(&models.join("vision.strata")),
+            8081,
         )
         .expect("create bundle profile");
         let raw = fs::read_to_string(&p).unwrap();
@@ -775,17 +853,17 @@ mod tests {
     #[test]
     fn control_vector_flags_roundtrip_and_clear() {
         let base = r#"{
-            "exe": "F:\\Strata\\engine\\build\\strata.exe",
+            "exe": "C:\\Strata\\engine\\build\\strata.exe",
             "model_name": "flash-next",
             "port": 8081,
-            "args": ["--model", "F:\\Models\\flash.gguf", "--max-ctx", "131072", "--kv", "int8", "--chunk", "1024"],
+            "args": ["--model", "C:\\Models\\flash.gguf", "--max-ctx", "131072", "--kv", "int8", "--chunk", "1024"],
             "args_written": []
         }"#;
         let mut f = parse_profile_flags(base).unwrap();
         assert!(!f.is_q4lite_strata());
         assert!(f.cvec_path.is_empty());
 
-        f.cvec_path = r"F:\Vectors\style.gguf".into();
+        f.cvec_path = r"C:\Vectors\style.gguf".into();
         f.cvec_scale = 0.75;
         f.cvec_use_layer_range = true;
         f.cvec_layer_start = 8;
@@ -801,7 +879,7 @@ mod tests {
         assert!(saved.contains("--cvec-dir"));
 
         let parsed = parse_profile_flags(&saved).unwrap();
-        assert_eq!(parsed.cvec_path, r"F:\Vectors\style.gguf");
+        assert_eq!(parsed.cvec_path, r"C:\Vectors\style.gguf");
         assert!((parsed.cvec_scale - 0.75).abs() < 1e-4);
         assert!(parsed.cvec_use_layer_range);
         assert_eq!(parsed.cvec_layer_start, 8);
@@ -816,5 +894,17 @@ mod tests {
         assert!(!clean.contains("--control-vector"));
         assert!(!clean.contains("--cvec-mode"));
         assert!(!clean.contains("--cvec-dir"));
+    }
+
+    #[test]
+    fn prefs_path_uses_user_local_app_data() {
+        let p = prefs_path();
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("strata-ui-prefs.json"));
+        let parent_name = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert!(parent_name.eq_ignore_ascii_case("strata-ui"));
     }
 }

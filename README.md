@@ -12,10 +12,16 @@ Ultra-lightweight native Rust desktop companion for [Niko1221/Strata](https://gi
 - **Smart Multi-File HF Bundle Downloader:** Browse Hugging Face `.strata` / `.gguf` repos with automatic role classification (`MAIN`, `PLE`, `MTP`, `VISION`), resumable SHA-256 verified batch downloads, error reporting, and 1-click profile generation.
 - **Build & Settings (with Launch Prerequisite Check):** Automatic launch-time scan of Source Building (`Git`, `VS 2022 C++ Build Tools` / `Xcode CLI` / `g++`, `CMake`, `Ninja`, `CUDA 13.x` / `Metal`), Runtime (`Python`, Strata `.venv`), and Model Conversion & Quantization (`torch`, `safetensors`, `transformers`, `gguf`, `sentencepiece`, `protobuf`, `huggingface_hub`, optional `tensorflow` bridge, `uv`) with 1-click installs via **`winget`** (Windows), **Homebrew (`brew`)** (macOS), native **`apt`/`dnf`/`pacman`/`zypper`** (Linux), and `.venv pip` — plus official/fork Git management, `START-HERE.bat --update`, multi-target CUDA source builder (`strata-q4-lite.exe`, `strata.exe`, or both), centralized preferences, and Strata-profile-only Backup & Restore.
 
-## Download (Windows x64)
-Download `strata-ui-v1.2.0-windows-x64.zip` (or standalone `strata-ui.exe`) from [GitHub Releases](https://github.com/shsorot/strata-UI/releases).
+## Settings Storage
+Preferences are stored strictly locally in your user profile directory (zero hardcoded paths or bundled state):
+- **Windows:** `%LOCALAPPDATA%\Strata-UI\strata-ui-prefs.json`
+- **macOS:** `~/Library/Application Support/Strata-UI/strata-ui-prefs.json`
+- **Linux:** `~/.config/strata-ui/strata-ui-prefs.json`
 
-> **Platform roadmap:** Windows x64 is supported in `v1.2.0`. Windows ARM64 and Linux builds are planned for upcoming releases.
+## Download (Windows x64)
+Download `strata-ui-v1.0.0-windows-x64.zip` (or standalone `strata-ui.exe`) from [GitHub Releases](https://github.com/shsorot/strata-UI/releases).
+
+> **Platform roadmap:** Windows x64 is supported in `v1.0.0`. Windows ARM64 and Linux builds are planned for upcoming releases.
 
 ## Build from Source (Windows x64)
 ```powershell
