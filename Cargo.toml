@@ -1,6 +1,6 @@
 [package]
 name = "strata-ui"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Ultra-lightweight native Rust control, monitor, source builder, and Hugging Face bundle manager for Niko1221/Strata"
 license = "MIT"

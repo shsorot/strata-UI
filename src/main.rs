@@ -2,21 +2,32 @@
 
 mod api;
 mod config_mgr;
+mod editors;
 mod hf;
 mod icon_art;
+mod jsonc;
+mod prereqs;
 mod process;
 mod theme;
+mod vscode_ext;
 
 use api::{post_control_async, run_quick_prompt, send_chat_stream, spawn_poller, TelemetryState};
 use config_mgr::{
-    apply_profile_flags, create_backup, create_profile_from_bundle, list_backups, list_profiles,
-    load_prefs, parse_profile_flags, restore_backup, save_prefs, BackupEntry, ProfileEntry,
-    ProfileFlags, UiPrefs, OFFICIAL_STRATA_REPO,
+    apply_profile_flags, create_backup, create_profile_from_bundle, export_backup_to, list_backups,
+    list_profiles, load_prefs, parse_profile_flags, restore_backup, save_prefs, BackupEntry,
+    ProfileEntry, ProfileFlags, UiPrefs, OFFICIAL_STRATA_REPO,
+};
+use editors::{
+    collect_profile_models, configure_editor, detect_all_editors, merge_live_models,
+    normalize_server_root, openai_base_url, preview_editor_snippet, remove_editor_strata,
+    DetectedEditor, EditorId, StrataModelInfo,
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 use hf::{BundleRole, HfManager};
-use process::ProcessManager;
+use prereqs::{PrereqCategory, PrereqManager};
+use process::{BuildTarget, ProcessManager};
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{atomic::Ordering, Arc, Mutex};
@@ -30,11 +41,23 @@ use theme::{
 enum Page {
     Monitor,
     Chat,
-    Profiles,
+    ModelsProfiles,
+    Editors,
     HfBundles,
-    BuildGit,
+    BuildSettings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonitorSubTab {
+    Overview,
     Logs,
-    BackupsPrefs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemSubTab {
+    BuildGit,
+    Prerequisites,
+    PrefsBackups,
 }
 
 struct StrataUiApp {
@@ -43,31 +66,35 @@ struct StrataUiApp {
     port_shared: Arc<Mutex<u16>>,
     telemetry: Arc<Mutex<TelemetryState>>,
     proc_mgr: ProcessManager,
+    prereqs: PrereqManager,
     hf: HfManager,
 
     page: Page,
+    monitor_tab: MonitorSubTab,
+    system_tab: SystemSubTab,
     toast: Option<(String, Color32, Instant)>,
 
-    // Profiles & Visual Flags
+    // Profiles & Cached Model Catalog
     profiles: Vec<ProfileEntry>,
+    cached_profile_models: Vec<StrataModelInfo>,
     profile_raw: String,
     profile_flags: ProfileFlags,
     profile_dirty: bool,
     show_raw_json: bool,
 
-    // Monitor extras: Live VRAM lending + Quick Prompt test
+    // Monitor: Live VRAM lending + compact tok/s benchmark
     vram_reserve_mib: u64,
-    quick_prompt_text: String,
-    quick_prompt_max_tokens: u64,
+    bench_prompt: String,
+    bench_max_tokens: u64,
 
-    // Native Streaming Chat page
+    // Native Streaming Chat
     chat_input: String,
     chat_system: String,
     chat_temp: f32,
     chat_max_tokens: u64,
     chat_cancel: Arc<std::sync::atomic::AtomicBool>,
 
-    // Logs
+    // Server Logs (sub-tab of Monitor)
     log_warnings_only: bool,
     log_filter: String,
     log_follow: bool,
@@ -78,11 +105,18 @@ struct StrataUiApp {
     hf_loaded: bool,
     bundle_profile_slug: String,
 
-    // Backups
+    // Build & Settings
+    pull_before_build: bool,
+    prereq_visible_console: bool,
+    prereq_banner_dismissed: bool,
     backup_label: String,
-    backup_include_companions: bool,
-    restore_companions: bool,
     backups: Vec<BackupEntry>,
+
+    // Editor Integrations
+    detected_editors: Vec<DetectedEditor>,
+    excluded_sync_models: HashSet<String>,
+    preview_editor: Option<EditorId>,
+    show_undetected_editors: bool,
 }
 
 impl StrataUiApp {
@@ -102,7 +136,7 @@ impl StrataUiApp {
 
         let mut prefs = prefs;
         prefs.selected_profile = selected;
-        // Keep server_url synced with the selected profile's port (e.g. 8081) so legacy prefs on 8080 never collide with Basalt
+        // Keep server_url synced with selected profile's port so legacy 8080 prefs never collide with Basalt
         if let Some(sel_prof) = profiles.iter().find(|p| p.filename == prefs.selected_profile) {
             let cur_port = parse_port(&prefs.server_url);
             if cur_port == 8080 && sel_prof.port != 8080 {
@@ -121,6 +155,10 @@ impl StrataUiApp {
         proc_mgr.spawn_instance_scanner(port_shared.clone(), service_verified);
         proc_mgr.refresh_git_and_toolchain(root.clone(), false);
 
+        let prereqs = PrereqManager::default();
+        prereqs.scan_async(root.clone());
+
+        let cached_profile_models = collect_profile_models(&root, &prefs.selected_profile);
         let backups = list_backups(&root);
 
         let mut app = Self {
@@ -129,17 +167,21 @@ impl StrataUiApp {
             port_shared,
             telemetry,
             proc_mgr,
+            prereqs,
             hf: HfManager::default(),
             page: Page::Monitor,
+            monitor_tab: MonitorSubTab::Overview,
+            system_tab: SystemSubTab::BuildGit,
             toast: None,
             profiles,
+            cached_profile_models,
             profile_raw: String::new(),
             profile_flags: ProfileFlags::default(),
             profile_dirty: false,
             show_raw_json: false,
             vram_reserve_mib: 0,
-            quick_prompt_text: "Write a 3-line Python function to compute Black-Scholes call delta.".into(),
-            quick_prompt_max_tokens: 160,
+            bench_prompt: "Write a 3-line Python function to compute Black-Scholes call delta.".into(),
+            bench_max_tokens: 160,
             chat_input: String::new(),
             chat_system: String::new(),
             chat_temp: 0.7,
@@ -152,12 +194,18 @@ impl StrataUiApp {
             hf_sort: "downloads".into(),
             hf_loaded: false,
             bundle_profile_slug: "custom-strata".into(),
+            pull_before_build: true,
+            prereq_visible_console: true,
+            prereq_banner_dismissed: false,
             backup_label: String::new(),
-            backup_include_companions: true,
-            restore_companions: false,
             backups,
+            detected_editors: Vec::new(),
+            excluded_sync_models: HashSet::new(),
+            preview_editor: None,
+            show_undetected_editors: false,
         };
         app.load_selected_profile();
+        app.rescan_editors();
         app
     }
 
@@ -176,8 +224,21 @@ impl StrataUiApp {
         parse_port(&self.prefs.server_url)
     }
 
+    fn sync_server_url_to_port(&mut self, port: u16) {
+        if self.server_port() != port {
+            self.prefs.server_url = format!("http://127.0.0.1:{port}");
+            *self.base_url_shared.lock().unwrap() = self.prefs.server_url.clone();
+            *self.port_shared.lock().unwrap() = port;
+            save_prefs(&self.prefs);
+        }
+    }
+
     fn notify(&mut self, msg: impl Into<String>, col: Color32) {
         self.toast = Some((msg.into(), col, Instant::now()));
+    }
+
+    fn rescan_editors(&mut self) {
+        self.detected_editors = detect_all_editors(&self.profile_flags.model_name);
     }
 
     fn refresh_profiles_and_backups(&mut self) {
@@ -190,7 +251,22 @@ impl StrataUiApp {
                 .map(|p| p.filename.clone())
                 .unwrap_or_default();
         }
+        self.cached_profile_models = collect_profile_models(&root, &self.prefs.selected_profile);
         self.backups = list_backups(&root);
+    }
+
+    fn models_with_live_overlay(&self, snap: &TelemetryState) -> Vec<StrataModelInfo> {
+        let loaded_model = snap
+            .status
+            .as_ref()
+            .filter(|s| s.loaded)
+            .and_then(|s| s.model.as_deref());
+        merge_live_models(
+            &self.cached_profile_models,
+            &self.prefs.selected_profile,
+            &snap.live_models,
+            loaded_model,
+        )
     }
 
     fn load_selected_profile(&mut self) {
@@ -213,24 +289,72 @@ impl StrataUiApp {
         }
     }
 
+    fn select_profile(&mut self, filename: String, server_online: bool) {
+        if filename == self.prefs.selected_profile {
+            return;
+        }
+        self.prefs.selected_profile = filename;
+        save_prefs(&self.prefs);
+        self.load_selected_profile();
+        if !server_online && self.profile_flags.port >= 1024 {
+            self.sync_server_url_to_port(self.profile_flags.port);
+        }
+        self.cached_profile_models = collect_profile_models(&self.root_path(), &self.prefs.selected_profile);
+        self.rescan_editors();
+    }
+
     fn apply_new_strata_root(&mut self, new_root: PathBuf, pal: Palette) {
         self.prefs.strata_root = new_root.display().to_string();
         save_prefs(&self.prefs);
         self.refresh_profiles_and_backups();
         self.load_selected_profile();
+        self.rescan_editors();
         self.proc_mgr.refresh_git_and_toolchain(new_root.clone(), false);
+        self.prereqs.scan_async(new_root.clone());
         self.notify(format!("Strata folder set to {}", new_root.display()), pal.accent);
+    }
+
+    /// Serializes either visual flags or raw JSON to disk, keeps poller port & cached models synced.
+    fn save_current_profile(&mut self) -> Result<(PathBuf, u16), String> {
+        let Some(path) = self.selected_profile_path() else {
+            return Err("No profile selected.".into());
+        };
+        let (pretty, updated_flags) = if self.show_raw_json {
+            let v = serde_json::from_str::<serde_json::Value>(&self.profile_raw)
+                .map_err(|e| format!("Invalid JSON: {e}"))?;
+            let p = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
+            let f = parse_profile_flags(&p)?;
+            (p, f)
+        } else {
+            let p = apply_profile_flags(&self.profile_raw, &self.profile_flags)?;
+            (p, self.profile_flags.clone())
+        };
+        fs::write(&path, &pretty).map_err(|e| format!("Save failed: {e}"))?;
+        let port = updated_flags.port;
+        self.profile_raw = pretty;
+        self.profile_flags = updated_flags;
+        self.profile_dirty = false;
+        self.sync_server_url_to_port(port);
+        self.refresh_profiles_and_backups();
+        self.rescan_editors();
+        Ok((path, port))
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snap: &TelemetryState, pal: Palette) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+
         // Brand lockup
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             draw_strata_mark(ui, 30.0, pal);
             ui.vertical(|ui| {
                 ui.label(RichText::new("Strata").size(20.0).strong().color(pal.ink));
-                ui.label(RichText::new(concat!("Control v", env!("CARGO_PKG_VERSION"))).monospace().size(10.5).color(pal.ink_muted));
+                ui.label(
+                    RichText::new(concat!("Control v", env!("CARGO_PKG_VERSION")))
+                        .monospace()
+                        .size(10.5)
+                        .color(pal.ink_muted),
+                );
             });
         });
         ui.add_space(10.0);
@@ -251,25 +375,29 @@ impl StrataUiApp {
             .find(|p| p.filename == self.prefs.selected_profile)
             .map(|p| p.model_name.clone())
             .unwrap_or_else(|| "No profile found".into());
+        let mut picked_profile: Option<String> = None;
         let combo_resp = egui::ComboBox::from_id_salt("sidebar_profile_picker")
             .selected_text(RichText::new(&cur_label).monospace().size(11.5).color(pal.ink))
             .width(avail_w)
             .truncate()
             .show_ui(ui, |ui| {
-                let list = self.profiles.clone();
-                for p in list {
+                for p in &self.profiles {
                     let is_sel = p.filename == self.prefs.selected_profile;
                     if ui
-                        .selectable_label(is_sel, RichText::new(format!("{} (:{})", p.model_name, p.port)).monospace().size(11.5))
+                        .selectable_label(
+                            is_sel,
+                            RichText::new(format!("{} (:{})", p.model_name, p.port)).monospace().size(11.5),
+                        )
                         .clicked()
                     {
-                        self.prefs.selected_profile = p.filename.clone();
-                        save_prefs(&self.prefs);
-                        self.load_selected_profile();
+                        picked_profile = Some(p.filename.clone());
                     }
                 }
             });
         combo_resp.response.on_hover_text(&cur_label);
+        if let Some(fname) = picked_profile {
+            self.select_profile(fname, snap.online || managed);
+        }
 
         ui.add_space(8.0);
 
@@ -279,10 +407,7 @@ impl StrataUiApp {
             if pill_button(ui, "  Start Strata  ", pal.accent, true, pal).clicked() {
                 if let Some(p) = self.selected_profile_path() {
                     let port = self.profile_flags.port;
-                    self.prefs.server_url = format!("http://127.0.0.1:{port}");
-                    *self.base_url_shared.lock().unwrap() = self.prefs.server_url.clone();
-                    *self.port_shared.lock().unwrap() = port;
-                    save_prefs(&self.prefs);
+                    self.sync_server_url_to_port(port);
                     match self.proc_mgr.start_strata(&self.root_path(), &p, port, self.prefs.open_visible_console) {
                         Ok(()) => self.notify("Strata starting...", pal.accent),
                         Err(e) => self.notify(e, pal.danger),
@@ -292,8 +417,11 @@ impl StrataUiApp {
                 }
             }
             if ui
-                .checkbox(&mut self.prefs.open_visible_console, RichText::new("Visible console").size(11.5).color(pal.ink_soft))
-                .on_hover_text("Launch Strata in a separate visible console window (unchecked = stream logs in Logs page)")
+                .checkbox(
+                    &mut self.prefs.open_visible_console,
+                    RichText::new("Visible console").size(11.5).color(pal.ink_soft),
+                )
+                .on_hover_text("Launch Strata in a separate visible console window (unchecked = stream logs in Monitor -> Server Logs)")
                 .changed()
             {
                 save_prefs(&self.prefs);
@@ -331,44 +459,78 @@ impl StrataUiApp {
         ui.separator();
         ui.add_space(6.0);
 
-        // Vertical navigation rail
-        let log_n = self.proc_mgr.local_logs.lock().unwrap().len();
-        let build_busy = self.proc_mgr.build_running.load(Ordering::SeqCst);
+        // Streamlined 6-tab navigation rail
+        let build_busy = self.proc_mgr.build_running.load(Ordering::SeqCst)
+            || self.prereqs.installing.load(Ordering::SeqCst);
         let dl_busy = self.hf.download.lock().unwrap().active;
+        let detected_n = self.detected_editors.iter().filter(|e| e.installed).count();
+        let req_missing_n = {
+            let rep = self.prereqs.report.lock().unwrap();
+            if rep.scanned { rep.missing_required().len() } else { 0 }
+        };
+        let build_tab_lbl = if build_busy {
+            "Build & Settings (Run)".to_string()
+        } else if req_missing_n > 0 {
+            format!("Build & Settings (!{req_missing_n})")
+        } else {
+            "Build & Settings".to_string()
+        };
         let nav_items = [
             (Page::Monitor, "Monitor".to_string(), None),
-            (Page::Chat, if snap.chat.streaming { "Chat (Live)".into() } else { "Chat".into() }, if snap.chat.streaming { Some(pal.accent) } else { None }),
-            (Page::Profiles, if self.profile_dirty { "Profiles & Flags *".into() } else { "Profiles & Flags".into() }, None),
-            (Page::HfBundles, if dl_busy { "HF Bundles (DL)".into() } else { "HF Bundles".into() }, if dl_busy { Some(pal.accent) } else { None }),
-            (Page::BuildGit, if build_busy { "Build & Git (Run)".into() } else { "Build & Git".into() }, if build_busy { Some(pal.warn) } else { None }),
-            (Page::Logs, format!("Logs ({log_n})"), None),
-            (Page::BackupsPrefs, "Backups & Prefs".into(), None),
+            (
+                Page::Chat,
+                if snap.chat.streaming { "Chat (Live)".into() } else { "Chat".into() },
+                if snap.chat.streaming { Some(pal.accent) } else { None },
+            ),
+            (
+                Page::ModelsProfiles,
+                if self.profile_dirty { "Models & Profiles *".into() } else { "Models & Profiles".into() },
+                None,
+            ),
+            (Page::Editors, format!("Editors ({detected_n})"), None),
+            (
+                Page::HfBundles,
+                if dl_busy { "HF Bundles (DL)".into() } else { "HF Bundles".into() },
+                if dl_busy { Some(pal.accent) } else { None },
+            ),
+            (
+                Page::BuildSettings,
+                build_tab_lbl,
+                if build_busy || req_missing_n > 0 { Some(pal.warn) } else { None },
+            ),
         ];
 
         for (p, label, badge) in nav_items {
             let sel = self.page == p;
             let bg = if sel { pal.accent_tint } else { Color32::TRANSPARENT };
             let fg = badge.unwrap_or(if sel { pal.accent_text } else { pal.ink_soft });
-            let stroke = if sel { Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 100)) } else { Stroke::NONE };
+            let stroke = if sel {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 100))
+            } else {
+                Stroke::NONE
+            };
             let btn = egui::Button::new(RichText::new(label).size(13.5).strong().color(fg))
                 .fill(bg)
                 .stroke(stroke)
                 .corner_radius(CornerRadius::same(8))
                 .truncate()
-                .min_size(Vec2::new(avail_w, 32.0));
+                .min_size(Vec2::new(avail_w, 33.0));
             if ui.add(btn).clicked() {
                 self.page = p;
                 if p == Page::HfBundles && !self.hf_loaded {
                     self.hf_loaded = true;
                     self.hf.search(self.hf_query.clone(), &self.hf_sort);
                 }
-                if p == Page::BackupsPrefs || p == Page::Profiles {
+                if matches!(p, Page::ModelsProfiles | Page::Editors | Page::BuildSettings) {
                     self.refresh_profiles_and_backups();
+                }
+                if p == Page::Editors {
+                    self.rescan_editors();
                 }
             }
         }
 
-        // Bottom sidebar footer: Open Strata Web UI + Theme toggle + host URL
+        // Bottom sidebar footer: canonical Web Chat link + Theme toggle + host URL
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(6.0);
             let host = self.prefs.server_url.trim_start_matches("http://").trim_start_matches("https://");
@@ -381,7 +543,10 @@ impl StrataUiApp {
                 apply_strata_theme(ctx, self.prefs.dark_mode);
             }
             if snap.online {
-                if ui.link(RichText::new("Open Strata Web Chat ->").monospace().size(11.5).color(pal.accent_text)).clicked() {
+                if ui
+                    .link(RichText::new("Open Strata Web Chat ->").monospace().size(11.5).color(pal.accent_text))
+                    .clicked()
+                {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(self.prefs.server_url.clone()));
                 }
             }
@@ -389,21 +554,68 @@ impl StrataUiApp {
     }
 
     fn render_monitor_page(&mut self, ui: &mut egui::Ui, snap: &TelemetryState, pal: Palette) {
+        let log_n = self.proc_mgr.local_logs.lock().unwrap().len();
+        ui.horizontal(|ui| {
+            if subtab_button(ui, "Overview", self.monitor_tab == MonitorSubTab::Overview, pal).clicked() {
+                self.monitor_tab = MonitorSubTab::Overview;
+            }
+            if subtab_button(
+                ui,
+                &format!("Server Logs ({log_n})"),
+                self.monitor_tab == MonitorSubTab::Logs,
+                pal,
+            )
+            .clicked()
+            {
+                self.monitor_tab = MonitorSubTab::Logs;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(tot) = snap.metrics.as_ref().and_then(|m| m.totals.as_ref()) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Session: {} req · {} prompt tok · {} output tok",
+                            tot.requests, tot.prompt, tot.written
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.ink_muted),
+                    );
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        match self.monitor_tab {
+            MonitorSubTab::Overview => self.render_monitor_overview(ui, snap, pal),
+            MonitorSubTab::Logs => self.render_server_logs(ui, pal),
+        }
+    }
+
+    fn render_monitor_overview(&mut self, ui: &mut egui::Ui, snap: &TelemetryState, pal: Palette) {
         let metrics = snap.metrics.as_ref();
         let status = snap.status.as_ref();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("monitor_overview_scroll").show(ui, |ui| {
             // Top 3 KPI cards
             ui.columns(3, |cols| {
                 // Decode card
                 cols[0].group(|ui| {
                     let live_dec = metrics.and_then(|m| m.live.tok_s).filter(|&v| v > 0.0);
-                    let last_dec = status.and_then(|s| s.last_timings.as_ref()).map(|t| t.predicted_per_second).filter(|&v| v > 0.0);
+                    let last_dec = status
+                        .and_then(|s| s.last_timings.as_ref())
+                        .map(|t| t.predicted_per_second)
+                        .filter(|&v| v > 0.0);
                     let shown = live_dec.or(last_dec);
                     ui.label(RichText::new("DECODE").monospace().size(11.0).strong().color(pal.ink_muted));
                     ui.horizontal(|ui| {
                         let s = shown.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(s).monospace().size(36.0).strong().color(if live_dec.is_some() { pal.accent } else { pal.ink }));
+                        ui.label(
+                            RichText::new(s)
+                                .monospace()
+                                .size(36.0)
+                                .strong()
+                                .color(if live_dec.is_some() { pal.accent } else { pal.ink }),
+                        );
                         ui.label(RichText::new("tok/s").monospace().size(12.0).color(pal.ink_muted));
                     });
                     let hist: Vec<Option<f32>> = if let Some(m) = metrics.filter(|m| !m.history.tok_s.is_empty()) {
@@ -418,20 +630,30 @@ impl StrataUiApp {
                 // Prefill card
                 cols[1].group(|ui| {
                     let live_pre = metrics.and_then(|m| m.live.prefill_tok_s_mean).filter(|&v| v > 0.0);
-                    let last_pre = status.and_then(|s| s.last_timings.as_ref()).map(|t| t.prompt_per_second).filter(|&v| v > 0.0);
+                    let last_pre = status
+                        .and_then(|s| s.last_timings.as_ref())
+                        .map(|t| t.prompt_per_second)
+                        .filter(|&v| v > 0.0);
                     let shown = live_pre.or(last_pre);
                     ui.label(RichText::new("PREFILL").monospace().size(11.0).strong().color(pal.ink_muted));
                     ui.horizontal(|ui| {
                         let s = shown.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(s).monospace().size(36.0).strong().color(if live_pre.is_some() { pal.info } else { pal.ink }));
+                        ui.label(
+                            RichText::new(s)
+                                .monospace()
+                                .size(36.0)
+                                .strong()
+                                .color(if live_pre.is_some() { pal.info } else { pal.ink }),
+                        );
                         ui.label(RichText::new("tok/s").monospace().size(12.0).color(pal.ink_muted));
                     });
-                    let hist: Vec<Option<f32>> = if let Some(m) = metrics.filter(|m| !m.history.prefill_tok_s_mean.is_empty()) {
-                        pad_tail(&m.history.prefill_tok_s_mean, 60)
-                    } else {
-                        let v: Vec<Option<f32>> = snap.prefill_hist_local.iter().copied().collect();
-                        pad_tail(&v, 60)
-                    };
+                    let hist: Vec<Option<f32>> =
+                        if let Some(m) = metrics.filter(|m| !m.history.prefill_tok_s_mean.is_empty()) {
+                            pad_tail(&m.history.prefill_tok_s_mean, 60)
+                        } else {
+                            let v: Vec<Option<f32>> = snap.prefill_hist_local.iter().copied().collect();
+                            pad_tail(&v, 60)
+                        };
                     draw_sparkline(ui, &hist, 58.0, pal.info, pal, shown.unwrap_or(200.0) as f32);
                 });
 
@@ -443,17 +665,39 @@ impl StrataUiApp {
                         if let Some(g) = &mach.gpu {
                             let frac = if g.total_mib > 0.0 { (g.used_mib / g.total_mib) as f32 } else { 0.0 };
                             ui.label(RichText::new(&g.name).strong().size(12.5).color(pal.ink));
-                            ui.label(RichText::new(format!("VRAM {:.0} / {:.0} MiB · {:.0}°C · {:.0}W", g.used_mib, g.total_mib, g.temp_c, g.power_w)).monospace().size(11.0).color(pal.ink_soft));
+                            ui.label(
+                                RichText::new(format!(
+                                    "VRAM {:.0} / {:.0} MiB · {:.0}°C · {:.0}W",
+                                    g.used_mib, g.total_mib, g.temp_c, g.power_w
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(pal.ink_soft),
+                            );
                             draw_capsule_bar(ui, frac, if frac > 0.92 { pal.warn } else { pal.accent }, pal, 6.0);
                             ui.add_space(6.0);
                         }
                         if let Some(r) = &mach.ram {
                             let frac = if r.total_gib > 0.0 { (r.used_gib / r.total_gib) as f32 } else { 0.0 };
-                            ui.label(RichText::new(format!("RAM  {:.1} / {:.1} GiB ({:.0}%)", r.used_gib, r.total_gib, frac * 100.0)).monospace().size(11.0).color(pal.ink_soft));
+                            ui.label(
+                                RichText::new(format!(
+                                    "RAM  {:.1} / {:.1} GiB ({:.0}%)",
+                                    r.used_gib,
+                                    r.total_gib,
+                                    frac * 100.0
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(pal.ink_soft),
+                            );
                             draw_capsule_bar(ui, frac, if frac > 0.88 { pal.warn } else { pal.info }, pal, 6.0);
                         }
                     } else {
-                        ui.label(RichText::new("Offline — start Strata or attach to inspect live GPU/RAM.").size(12.0).color(pal.ink_muted));
+                        ui.label(
+                            RichText::new("Offline — start Strata or attach to inspect live GPU/RAM.")
+                                .size(12.0)
+                                .color(pal.ink_muted),
+                        );
                         ui.add_space(44.0);
                     }
                 });
@@ -461,7 +705,7 @@ impl StrataUiApp {
 
             ui.add_space(8.0);
 
-            // Layered Stratigraphy Expert Heat Bands + Live VRAM Lending (/v1/vram)
+            // Expert Heat Bands + Live VRAM Reserve / Lending (/v1/vram)
             ui.columns(2, |cols| {
                 cols[0].group(|ui| {
                     let heat = snap.expert_heat.as_ref();
@@ -471,12 +715,31 @@ impl StrataUiApp {
                         if t > 0 { Some(s as f32 / t as f32) } else { None }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("STRATA EXPERT HEAT BANDS").monospace().size(11.0).strong().color(pal.ink_muted));
+                        ui.label(
+                            RichText::new("STRATA EXPERT HEAT BANDS")
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(pal.ink_muted),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(h) = heat.filter(|h| h.ranked > 0) {
-                                ui.label(RichText::new(format!("{} layers × {} experts ({} ranked)", h.layers, h.experts, h.ranked)).monospace().size(10.5).color(pal.accent_text));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} layers × {} experts ({} ranked)",
+                                        h.layers, h.experts, h.ranked
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(pal.accent_text),
+                                );
                             } else if let Some(vf) = vram_frac {
-                                ui.label(RichText::new(format!("{:.0}% experts in VRAM", vf * 100.0)).monospace().size(10.5).color(pal.accent_text));
+                                ui.label(
+                                    RichText::new(format!("{:.0}% experts in VRAM", vf * 100.0))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.accent_text),
+                                );
                             } else {
                                 ui.label(RichText::new("/api/expert-heat").monospace().size(10.5).color(pal.ink_muted));
                             }
@@ -490,22 +753,49 @@ impl StrataUiApp {
                     }
                 });
 
-                // Live VRAM Reserve / Lending (/v1/vram)
                 cols[1].group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("LIVE VRAM RESERVE / LENDING (/v1/vram)").monospace().size(11.0).strong().color(pal.ink_muted));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("LIVE VRAM RESERVE / LENDING (/v1/vram)")
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(pal.ink_muted),
+                        );
                         if let Some(vs) = status.and_then(|s| s.vram.as_ref()) {
                             if let Some(ap) = vs.applied {
-                                ui.label(RichText::new(format!("applied: {ap} MiB")).monospace().size(10.5).color(pal.accent_text));
+                                ui.label(
+                                    RichText::new(format!("applied: {ap} MiB"))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.accent_text),
+                                );
+                            }
+                            if let Some(pend) = vs.pending {
+                                ui.label(
+                                    RichText::new(format!("pending: {pend} MiB"))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.warn),
+                                );
                             }
                         }
                     });
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Lend VRAM back to games/ComfyUI without unloading Strata, then reclaim.").size(11.5).color(pal.ink_soft));
+                    ui.label(
+                        RichText::new("Lend VRAM back to games/ComfyUI without unloading Strata, then reclaim.")
+                            .size(11.5)
+                            .color(pal.ink_soft),
+                    );
+                    if let Some(err) = status
+                        .and_then(|s| s.vram.as_ref())
+                        .and_then(|v| v.error.as_deref())
+                        .filter(|e| !e.is_empty())
+                    {
+                        ui.label(RichText::new(format!("VRAM error: {err}")).monospace().size(11.0).color(pal.danger));
+                    }
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Slider::new(&mut self.vram_reserve_mib, 0..=14336).suffix(" MiB"));
-                    });
+                    ui.add(egui::Slider::new(&mut self.vram_reserve_mib, 0..=14336).suffix(" MiB"));
                     ui.horizontal_wrapped(|ui| {
                         for (lbl, mib) in [("0 (Full GPU)", 0u64), ("2 GiB", 2048), ("6 GiB", 6144), ("12 GiB", 12288)] {
                             if ui.small_button(lbl).clicked() {
@@ -525,7 +815,7 @@ impl StrataUiApp {
                                     format!("Set VRAM reserve {} MiB", self.vram_reserve_mib),
                                 );
                             }
-                            if ui.button("Reclaim All (Default)").clicked() {
+                            if ui.button("Reclaim All").clicked() {
                                 self.vram_reserve_mib = 0;
                                 post_control_async(
                                     self.prefs.server_url.clone(),
@@ -542,30 +832,26 @@ impl StrataUiApp {
 
             ui.add_space(8.0);
 
-            // Built-in Quick Prompt / tok-s Smoke Test
+            // Compact 1-click tok/s Benchmark strip (avoids duplicating the Chat tab)
             ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("QUICK PROMPT / TOK/S SMOKE TEST").monospace().size(11.0).strong().color(pal.ink_muted));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !snap.quick_prompt.summary.is_empty() {
-                            let col = if snap.quick_prompt.error.is_some() { pal.danger } else { pal.accent_text };
-                            ui.label(RichText::new(&snap.quick_prompt.summary).monospace().size(11.5).color(col));
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.quick_prompt_text).desired_width(480.0));
-                    ui.label("Max tok:");
-                    ui.add(egui::DragValue::new(&mut self.quick_prompt_max_tokens).range(16..=2048));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("TOK/S BENCHMARK")
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(pal.ink_muted),
+                    );
                     ui.add_enabled_ui(snap.online && !snap.quick_prompt.running, |ui| {
-                        if pill_button(ui, "Run Test", pal.accent, true, pal).clicked() {
-                            let model = status.and_then(|s| s.model.clone()).unwrap_or_else(|| self.profile_flags.model_name.clone());
+                        if pill_button(ui, "Run Smoke Test", pal.accent, true, pal).clicked() {
+                            let model = status
+                                .and_then(|s| s.model.clone())
+                                .unwrap_or_else(|| self.profile_flags.model_name.clone());
                             run_quick_prompt(
                                 self.prefs.server_url.clone(),
                                 model,
-                                self.quick_prompt_text.clone(),
-                                self.quick_prompt_max_tokens,
+                                self.bench_prompt.clone(),
+                                self.bench_max_tokens,
                                 self.telemetry.clone(),
                             );
                         }
@@ -573,25 +859,57 @@ impl StrataUiApp {
                     if snap.quick_prompt.running {
                         ui.spinner();
                     }
+                    if !snap.quick_prompt.summary.is_empty() {
+                        let col = if snap.quick_prompt.error.is_some() {
+                            pal.danger
+                        } else {
+                            pal.accent_text
+                        };
+                        ui.label(RichText::new(&snap.quick_prompt.summary).monospace().size(11.5).color(col));
+                    }
                 });
                 if let Some(err) = &snap.quick_prompt.error {
-                    ui.label(RichText::new(err).monospace().size(11.5).color(pal.danger));
-                } else if !snap.quick_prompt.output.is_empty() {
-                    egui::Frame::new()
-                        .fill(pal.code_bg)
-                        .inner_margin(egui::Margin::same(8))
-                        .corner_radius(CornerRadius::same(6))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical().id_salt("quick_out_scroll").max_height(90.0).show(ui, |ui| {
-                                ui.label(RichText::new(&snap.quick_prompt.output).monospace().size(11.5).color(Color32::from_rgb(0xE6, 0xE9, 0xEC)));
-                            });
-                        });
+                    ui.label(RichText::new(err).monospace().size(11.0).color(pal.danger));
                 }
+                egui::CollapsingHeader::new(
+                    RichText::new("Customize benchmark prompt / inspect last output")
+                        .size(11.0)
+                        .color(pal.ink_muted),
+                )
+                .id_salt("monitor_bench_drawer")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.bench_prompt).desired_width(480.0));
+                        ui.label("Max tok:");
+                        ui.add(egui::DragValue::new(&mut self.bench_max_tokens).range(16..=2048));
+                    });
+                    if !snap.quick_prompt.output.is_empty() {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(pal.code_bg)
+                            .inner_margin(egui::Margin::same(8))
+                            .corner_radius(CornerRadius::same(6))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("quick_out_scroll")
+                                    .max_height(80.0)
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(&snap.quick_prompt.output)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(0xE6, 0xE9, 0xEC)),
+                                        );
+                                    });
+                            });
+                    }
+                });
             });
 
             ui.add_space(8.0);
 
-            // Strata Processes (auto-attach + orphan management) & Slots side by side
+            // Strata Processes & Slots side by side
             ui.columns(2, |cols| {
                 let instances = self.proc_mgr.detected_instances.lock().unwrap().clone();
                 let attached_pid = self.proc_mgr.attached_pid.load(Ordering::SeqCst);
@@ -599,7 +917,13 @@ impl StrataUiApp {
 
                 cols[0].group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("STRATA PROCESSES ({})", instances.len())).monospace().size(11.0).strong().color(if orphans > 0 { pal.warn } else { pal.ink_muted }));
+                        ui.label(
+                            RichText::new(format!("STRATA PROCESSES ({})", instances.len()))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(if orphans > 0 { pal.warn } else { pal.ink_muted }),
+                        );
                         if orphans > 0 {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if pill_button(ui, "Kill All Orphans", pal.danger, false, pal).clicked() {
@@ -626,16 +950,19 @@ impl StrataUiApp {
                                 "listener".into()
                             };
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("PID {:<6} {}", inst.pid, inst.name)).monospace().size(11.5).color(pal.ink));
+                                ui.label(
+                                    RichText::new(format!("PID {:<6} {}", inst.pid, inst.name))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.ink),
+                                );
                                 ui.label(RichText::new(format!("{role} · {ram}")).monospace().size(11.0).color(col));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button(RichText::new("Kill").color(pal.danger)).clicked() {
                                         self.proc_mgr.kill_specific_pid(inst.pid);
                                     }
-                                    if inst.is_orphan() {
-                                        if ui.small_button("Attach").clicked() {
-                                            self.proc_mgr.attach_to_pid(inst.pid);
-                                        }
+                                    if inst.is_orphan() && ui.small_button("Attach").clicked() {
+                                        self.proc_mgr.attach_to_pid(inst.pid);
                                     }
                                 });
                             });
@@ -644,7 +971,13 @@ impl StrataUiApp {
                 });
 
                 cols[1].group(|ui| {
-                    ui.label(RichText::new(format!("SLOTS ({})", snap.slots.len())).monospace().size(11.0).strong().color(pal.ink_muted));
+                    ui.label(
+                        RichText::new(format!("SLOTS ({})", snap.slots.len()))
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(pal.ink_muted),
+                    );
                     ui.add_space(4.0);
                     if snap.slots.is_empty() {
                         ui.label(RichText::new("No active slots.").color(pal.ink_muted));
@@ -653,10 +986,39 @@ impl StrataUiApp {
                             let frac = if s.n_ctx > 0 { s.ctx_used as f32 / s.n_ctx as f32 } else { 0.0 };
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("Slot {}", s.id + 1)).monospace().strong());
-                                let st = if !s.is_processing { "idle" } else if s.state.as_deref() == Some("prefill") { "reading" } else { "decoding" };
-                                ui.label(RichText::new(st).monospace().size(11.0).color(if s.is_processing { pal.accent } else { pal.ink_muted }));
+                                let st = if !s.is_processing {
+                                    "idle"
+                                } else if s.state.as_deref() == Some("prefill") {
+                                    "reading"
+                                } else {
+                                    "decoding"
+                                };
+                                ui.label(
+                                    RichText::new(st)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(if s.is_processing { pal.accent } else { pal.ink_muted }),
+                                );
+                                if let Some(tps) = s.tok_s.filter(|&v| v > 0.0) {
+                                    ui.label(RichText::new(format!("{tps:.1} t/s")).monospace().size(10.5).color(pal.accent_text));
+                                }
+                                if s.drafts_offered > 0 {
+                                    let pct = (s.drafts_accepted as f64 / s.drafts_offered as f64) * 100.0;
+                                    ui.label(
+                                        RichText::new(format!("MTP {pct:.0}%"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(pal.info),
+                                    )
+                                    .on_hover_text(format!("Drafts accepted: {} / {}", s.drafts_accepted, s.drafts_offered));
+                                }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("{}k / {}k", s.ctx_used / 1024, s.n_ctx / 1024)).monospace().size(11.0).color(pal.ink_muted));
+                                    ui.label(
+                                        RichText::new(format!("{}k / {}k", s.ctx_used / 1024, s.n_ctx / 1024))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(pal.ink_muted),
+                                    );
                                 });
                             });
                             draw_capsule_bar(ui, frac, if s.is_processing { pal.accent } else { pal.line }, pal, 4.0);
@@ -668,16 +1030,69 @@ impl StrataUiApp {
         });
     }
 
+    fn render_server_logs(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.log_warnings_only, "Warnings / Errors only");
+            ui.checkbox(&mut self.log_follow, "Auto-scroll");
+            ui.label("Filter:");
+            ui.add(egui::TextEdit::singleline(&mut self.log_filter).desired_width(220.0));
+            if ui.button("Clear").clicked() {
+                self.proc_mgr.local_logs.lock().unwrap().clear();
+            }
+        });
+        ui.add_space(6.0);
+        let lines: Vec<String> = self.proc_mgr.local_logs.lock().unwrap().iter().cloned().collect();
+        let needle = self.log_filter.to_ascii_lowercase();
+        egui::Frame::new()
+            .fill(pal.code_bg)
+            .inner_margin(egui::Margin::same(10))
+            .corner_radius(CornerRadius::same(8))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("server_logs_scroll")
+                    .stick_to_bottom(self.log_follow)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if lines.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No integrated server logs yet (if 'Visible console' is enabled, output streams in the separate console window).",
+                                )
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.ink_muted),
+                            );
+                        }
+                        for line in &lines {
+                            let is_warn = line.contains("WARN")
+                                || line.contains("warn")
+                                || line.contains("ERROR")
+                                || line.contains("error")
+                                || line.contains("[err]");
+                            if self.log_warnings_only && !is_warn {
+                                continue;
+                            }
+                            if !needle.is_empty() && !line.to_ascii_lowercase().contains(&needle) {
+                                continue;
+                            }
+                            let col = if line.contains("ERROR") || line.contains("error") {
+                                pal.danger
+                            } else if is_warn {
+                                pal.warn
+                            } else {
+                                Color32::from_rgb(0xD5, 0xDC, 0xE2)
+                            };
+                            ui.label(RichText::new(line).monospace().size(11.5).color(col));
+                        }
+                    });
+            });
+    }
+
     fn render_chat_page(&mut self, ui: &mut egui::Ui, snap: &TelemetryState, pal: Palette) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("NATIVE STREAMING CHAT").monospace().size(12.0).strong().color(pal.ink_muted));
             ui.label(RichText::new("(zero WebView2 VRAM overhead)").monospace().size(11.0).color(pal.ink_muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if snap.online {
-                    if pill_button(ui, "Open Strata Web UI", pal.info, false, pal).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(self.prefs.server_url.clone()));
-                    }
-                }
                 if ui.button("Clear Chat").clicked() && !snap.chat.streaming {
                     let mut st = self.telemetry.lock().unwrap();
                     st.chat.messages.clear();
@@ -702,7 +1117,6 @@ impl StrataUiApp {
 
         ui.add_space(6.0);
 
-        // Message history scroll area
         let avail_h = (ui.available_height() - 108.0).max(160.0);
         egui::Frame::new()
             .fill(pal.surface)
@@ -818,92 +1232,170 @@ impl StrataUiApp {
         });
     }
 
-    fn render_profiles_page(&mut self, ui: &mut egui::Ui, pal: Palette) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("VISUAL PROFILE & FLAG EDITOR").monospace().size(12.0).strong().color(pal.ink_muted));
+    fn render_models_profiles_page(&mut self, ui: &mut egui::Ui, snap: &TelemetryState, pal: Palette) {
+        let all_models = self.models_with_live_overlay(snap);
+        let managed = self.proc_mgr.managed_running.load(Ordering::SeqCst);
+
+        // Top action bar for saving the selected profile
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("MODELS & PROFILE FLAGS")
+                    .monospace()
+                    .size(12.0)
+                    .strong()
+                    .color(pal.ink_muted),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if pill_button(ui, "Save & Restart Strata", pal.accent, true, pal).clicked() {
-                    if let Some(path) = self.selected_profile_path() {
-                        let out = if self.show_raw_json {
-                            serde_json::from_str::<serde_json::Value>(&self.profile_raw)
-                                .map_err(|e| format!("Invalid JSON: {e}"))
-                                .and_then(|v| serde_json::to_string_pretty(&v).map(|s| s + "\n").map_err(|e| e.to_string()))
-                        } else {
-                            apply_profile_flags(&self.profile_raw, &self.profile_flags)
-                        };
-                        match out {
-                            Ok(pretty) => {
-                                if let Err(e) = fs::write(&path, &pretty) {
-                                    self.notify(format!("Save failed: {e}"), pal.danger);
-                                } else {
-                                    self.profile_raw = pretty;
-                                    self.profile_dirty = false;
-                                    self.proc_mgr.stop_strata(self.server_port());
-                                    std::thread::sleep(Duration::from_millis(600));
-                                    let port = self.profile_flags.port;
-                                    match self.proc_mgr.start_strata(&self.root_path(), &path, port, self.prefs.open_visible_console) {
-                                        Ok(()) => self.notify("Saved profile & restarted Strata.", pal.accent),
-                                        Err(e) => self.notify(format!("Saved profile, start error: {e}"), pal.danger),
-                                    }
-                                }
+                    match self.save_current_profile() {
+                        Ok((path, port)) => {
+                            self.proc_mgr.stop_strata(port);
+                            std::thread::sleep(Duration::from_millis(600));
+                            match self.proc_mgr.start_strata(&self.root_path(), &path, port, self.prefs.open_visible_console) {
+                                Ok(()) => self.notify("Saved profile & restarted Strata.", pal.accent),
+                                Err(e) => self.notify(format!("Saved profile, start error: {e}"), pal.danger),
                             }
-                            Err(e) => self.notify(e, pal.danger),
                         }
+                        Err(e) => self.notify(e, pal.danger),
                     }
                 }
                 if pill_button(ui, "Save Profile", pal.accent, false, pal).clicked() {
-                    if let Some(path) = self.selected_profile_path() {
-                        let out = if self.show_raw_json {
-                            serde_json::from_str::<serde_json::Value>(&self.profile_raw)
-                                .map_err(|e| format!("Invalid JSON: {e}"))
-                                .and_then(|v| serde_json::to_string_pretty(&v).map(|s| s + "\n").map_err(|e| e.to_string()))
-                        } else {
-                            apply_profile_flags(&self.profile_raw, &self.profile_flags)
-                        };
-                        match out {
-                            Ok(pretty) => {
-                                if let Err(e) = fs::write(&path, &pretty) {
-                                    self.notify(format!("Save failed: {e}"), pal.danger);
-                                } else {
-                                    self.profile_raw = pretty;
-                                    self.profile_dirty = false;
-                                    self.refresh_profiles_and_backups();
-                                    self.notify("Saved Strata profile.", pal.accent);
-                                }
+                    match self.save_current_profile() {
+                        Ok(_) => self.notify("Saved Strata profile.", pal.accent),
+                        Err(e) => self.notify(e, pal.danger),
+                    }
+                }
+                let prev_raw = self.show_raw_json;
+                if ui.checkbox(&mut self.show_raw_json, "Raw JSON").changed() {
+                    if self.show_raw_json && !prev_raw {
+                        // Visual -> Raw sync
+                        if let Ok(pretty) = apply_profile_flags(&self.profile_raw, &self.profile_flags) {
+                            self.profile_raw = pretty;
+                        }
+                    } else if !self.show_raw_json && prev_raw {
+                        // Raw -> Visual sync
+                        match parse_profile_flags(&self.profile_raw) {
+                            Ok(parsed) => self.profile_flags = parsed,
+                            Err(e) => {
+                                self.show_raw_json = true;
+                                self.notify(format!("Fix JSON before switching back: {e}"), pal.danger);
                             }
-                            Err(e) => self.notify(e, pal.danger),
                         }
                     }
                 }
-                ui.checkbox(&mut self.show_raw_json, "Raw JSON");
+                if ui.small_button("Refresh").clicked() {
+                    self.refresh_profiles_and_backups();
+                    self.load_selected_profile();
+                }
             });
         });
         ui.add_space(6.0);
 
-        if self.selected_profile_path().is_none() {
-            ui.label(RichText::new("No strata-*.json profiles found in <Strata>/terminal. Download a bundle in HF Bundles or pick your Strata folder.").color(pal.warn));
-            return;
-        }
+        egui::ScrollArea::vertical().id_salt("models_profiles_scroll").show(ui, |ui| {
+            // 1. Configured Models Catalog (cached, zero per-frame disk I/O)
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(format!("CONFIGURED STRATA MODELS ({})", all_models.len()))
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(pal.ink_muted),
+                );
+                ui.add_space(4.0);
+                if all_models.is_empty() {
+                    ui.label(
+                        RichText::new("No strata-*.json profiles found in <Strata>/terminal. Download a bundle in HF Bundles or set your Strata folder in Build & Settings.")
+                            .color(pal.warn),
+                    );
+                } else {
+                    let mut switch_to: Option<String> = None;
+                    for m in &all_models {
+                        egui::Frame::new()
+                            .fill(if m.is_active_profile { pal.accent_tint } else { pal.surface_2 })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if m.is_live_loaded { pal.accent } else { pal.line_soft },
+                            ))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&m.id).monospace().size(12.0).strong().color(pal.ink));
+                                    if m.is_live_loaded {
+                                        status_pill(ui, "LIVE · LOADED", pal.accent);
+                                    } else if m.is_active_profile {
+                                        status_pill(ui, "EDITING", pal.info);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{} · kv:{} · :{}", m.ctx_label(), m.kv, m.port))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(pal.ink_soft),
+                                    );
+                                    if m.vision {
+                                        ui.label(RichText::new("[VISION]").monospace().size(10.5).color(pal.info));
+                                    }
+                                    if m.mtp {
+                                        ui.label(RichText::new("[MTP]").monospace().size(10.5).color(pal.warn));
+                                    }
+                                    if m.thinking {
+                                        ui.label(
+                                            RichText::new(format!("[THINK:{}]", m.effort))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(pal.accent_text),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(if m.uses_local_build { "[LOCAL]" } else { "[PREBUILT]" })
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(if m.uses_local_build { pal.accent_text } else { pal.ink_muted }),
+                                    );
 
-        if self.show_raw_json {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Copy ID").clicked() {
+                                            ui.ctx().copy_text(m.id.clone());
+                                            self.notify(format!("Copied '{}'", m.id), pal.accent);
+                                        }
+                                        if !m.is_active_profile && m.profile_filename.ends_with(".json") {
+                                            if ui.small_button("Select / Edit").clicked() {
+                                                switch_to = Some(m.profile_filename.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    if let Some(fname) = switch_to {
+                        self.select_profile(fname, snap.online || managed);
+                    }
+                }
+            });
+
+            if self.selected_profile_path().is_none() {
+                return;
+            }
+            ui.add_space(8.0);
+
+            if self.show_raw_json {
                 if ui
                     .add(
                         egui::TextEdit::multiline(&mut self.profile_raw)
                             .font(FontId::monospace(11.5))
                             .code_editor()
                             .desired_width(f32::INFINITY)
-                            .desired_rows(28),
+                            .desired_rows(26),
                     )
                     .changed()
                 {
                     self.profile_dirty = true;
                 }
-            });
-            return;
-        }
+                return;
+            }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 2. Visual Flag Editor
             let mut ch = false;
             ui.group(|ui| {
                 ui.label(RichText::new("PERFORMANCE & RUNTIME FLAGS").monospace().size(11.0).strong().color(pal.ink_muted));
@@ -968,6 +1460,73 @@ impl StrataUiApp {
             });
 
             ui.add_space(8.0);
+            // Single canonical Engine Binary selector
+            let root = self.root_path();
+            let expected_local = self.profile_flags.expected_local_exe(&root);
+            let local_exists = expected_local.is_file();
+            let using_comp = self.profile_flags.uses_component_exe();
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("ENGINE BINARY (PREBUILT VS LOCAL SOURCE BUILD)")
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(pal.ink_muted),
+                    );
+                    let (mode_txt, mode_col) = if using_comp {
+                        ("Prebuilt Component", pal.info)
+                    } else if PathBuf::from(&self.profile_flags.exe).is_file() {
+                        ("Local Source Build [Built]", pal.accent_text)
+                    } else {
+                        ("Local Source Build [Compile in Build & Settings]", pal.warn)
+                    };
+                    ui.label(RichText::new(mode_txt).monospace().size(11.0).color(mode_col));
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if pill_button(ui, "Use Prebuilt Component", pal.info, using_comp, pal).clicked() {
+                        self.profile_flags.set_engine_source(&root, false);
+                        ch = true;
+                    }
+                    let local_lbl = if local_exists {
+                        "Use Local Source Build (Built)"
+                    } else {
+                        "Use Local Source Build (Not Built)"
+                    };
+                    if pill_button(ui, local_lbl, pal.accent, !using_comp, pal).clicked() {
+                        self.profile_flags.set_engine_source(&root, true);
+                        ch = true;
+                    }
+                    if !self.profile_flags.lib_dirs.is_empty() {
+                        ui.label(
+                            RichText::new(format!("+ {} CUDA DLL dir(s)", self.profile_flags.lib_dirs.len()))
+                                .monospace()
+                                .size(10.5)
+                                .color(pal.accent_text),
+                        )
+                        .on_hover_text(self.profile_flags.lib_dirs.join("\n"));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Engine exe:        ").monospace().size(11.5).color(pal.ink_soft));
+                    ch |= ui.add(egui::TextEdit::singleline(&mut self.profile_flags.exe).desired_width(470.0)).changed();
+                    if ui.small_button("Browse").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Engine Executable", &["exe"]).pick_file() {
+                            self.profile_flags.exe = p.display().to_string();
+                            if self.profile_flags.lib_dirs.is_empty() {
+                                if let Some(cuda) = process::detect_cuda13_root() {
+                                    self.profile_flags.lib_dirs = process::cuda_runtime_lib_dirs(&cuda);
+                                }
+                            }
+                            ch = true;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
             ui.group(|ui| {
                 ui.label(RichText::new("MODEL BUNDLE FILE PATHS").monospace().size(11.0).strong().color(pal.ink_muted));
                 ui.add_space(4.0);
@@ -996,9 +1555,419 @@ impl StrataUiApp {
                 }
             });
 
+            ui.add_space(8.0);
+            // Collapsible Control Vectors (auto-collapsed on q4_lite where unsupported)
+            let q4lite_profile = self.profile_flags.is_q4lite_strata();
+            let cvec_hdr = if !self.profile_flags.cvec_path.trim().is_empty() {
+                "CONTROL VECTORS (ACTIVE)"
+            } else if q4lite_profile {
+                "CONTROL VECTORS (strata.exe GGUF only — not supported on strata-q4-lite)"
+            } else {
+                "CONTROL VECTORS (RESIDUAL STREAM STEERING)"
+            };
+            ui.group(|ui| {
+                egui::CollapsingHeader::new(
+                    RichText::new(cvec_hdr)
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(if q4lite_profile { pal.ink_muted } else { pal.accent_text }),
+                )
+                .id_salt(format!("cvec_hdr_{}", self.prefs.selected_profile))
+                .default_open(!q4lite_profile || !self.profile_flags.cvec_path.trim().is_empty())
+                .show(ui, |ui| {
+                    if q4lite_profile {
+                        ui.label(
+                            RichText::new("Note: strata-q4-lite (.strata) does not implement --control-vector* yet.")
+                                .monospace()
+                                .size(10.5)
+                                .color(pal.warn),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Vector .gguf:      ").monospace().size(11.5).color(pal.ink_soft));
+                        ch |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.profile_flags.cvec_path)
+                                    .hint_text("path\\to\\control_vector.gguf  (or FILE:SCALE,FILE2:SCALE2)")
+                                    .desired_width(430.0),
+                            )
+                            .changed();
+                        if ui.small_button("Browse").clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .add_filter("Control Vector GGUF", &["gguf"])
+                                .pick_file()
+                            {
+                                self.profile_flags.cvec_path = p.display().to_string();
+                                ch = true;
+                            }
+                        }
+                        if !self.profile_flags.cvec_path.is_empty() && ui.small_button("Clear").clicked() {
+                            self.profile_flags.cvec_path.clear();
+                            ch = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    egui::Grid::new("strata_cvec_grid").num_columns(4).spacing([14.0, 6.0]).show(ui, |ui| {
+                        ui.label("Scale (--control-vector-scaled):");
+                        ch |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.profile_flags.cvec_scale)
+                                    .speed(0.05)
+                                    .range(-5.0..=5.0)
+                                    .max_decimals(3),
+                            )
+                            .changed();
+                        ui.label("Mode (--cvec-mode):");
+                        egui::ComboBox::from_id_salt("st_cvec_mode")
+                            .selected_text(&self.profile_flags.cvec_mode)
+                            .show_ui(ui, |ui| {
+                                for m in ["add", "project"] {
+                                    ch |= ui
+                                        .selectable_value(&mut self.profile_flags.cvec_mode, m.into(), m)
+                                        .changed();
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Direction (--cvec-dir):");
+                        ch |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.profile_flags.cvec_dir)
+                                    .hint_text("per-layer or single:L")
+                                    .desired_width(150.0),
+                            )
+                            .changed();
+                        ui.label("Layer Range:");
+                        ui.horizontal(|ui| {
+                            ch |= ui.checkbox(&mut self.profile_flags.cvec_use_layer_range, "Custom").changed();
+                            ui.add_enabled_ui(self.profile_flags.cvec_use_layer_range, |ui| {
+                                ch |= ui
+                                    .add(egui::DragValue::new(&mut self.profile_flags.cvec_layer_start).prefix("from:").range(1..=128))
+                                    .changed();
+                                ch |= ui
+                                    .add(egui::DragValue::new(&mut self.profile_flags.cvec_layer_end).prefix("to:").range(1..=128))
+                                    .changed();
+                            });
+                        });
+                        ui.end_row();
+                    });
+                });
+            });
+
             if ch {
                 self.profile_dirty = true;
             }
+        });
+    }
+
+    fn render_editors_page(&mut self, ui: &mut egui::Ui, snap: &TelemetryState, pal: Palette) {
+        let all_models = self.models_with_live_overlay(snap);
+        let sync_models: Vec<StrataModelInfo> = all_models
+            .iter()
+            .filter(|m| !self.excluded_sync_models.contains(&m.id))
+            .cloned()
+            .collect();
+        let oai_url = openai_base_url(&self.prefs.server_url);
+        let anth_url = normalize_server_root(&self.prefs.server_url);
+
+        egui::ScrollArea::vertical().id_salt("editors_page_scroll").show(ui, |ui| {
+            // Compact Endpoints + Model Sync Selection bar
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("LOCAL ENDPOINTS & MODELS TO SYNC")
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(pal.ink_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Refresh").clicked() {
+                            self.refresh_profiles_and_backups();
+                            self.rescan_editors();
+                            self.notify(
+                                format!(
+                                    "Refreshed {} model(s) & {} detected editor(s).",
+                                    self.cached_profile_models.len(),
+                                    self.detected_editors.iter().filter(|e| e.installed).count()
+                                ),
+                                pal.info,
+                            );
+                        }
+                        if ui.small_button("Copy Anthropic URL").clicked() {
+                            ui.ctx().copy_text(anth_url.clone());
+                            self.notify(format!("Copied {anth_url}"), pal.accent);
+                        }
+                        if ui.small_button("Copy OpenAI /v1 URL").clicked() {
+                            ui.ctx().copy_text(oai_url.clone());
+                            self.notify(format!("Copied {oai_url}"), pal.accent);
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!("OpenAI: {oai_url}  ·  Anthropic: {anth_url}  ·  API Key: strata-local"))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.ink_soft),
+                );
+                ui.add_space(4.0);
+                if all_models.is_empty() {
+                    ui.label(RichText::new("No Strata models configured yet.").color(pal.warn));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for m in &all_models {
+                            let mut included = !self.excluded_sync_models.contains(&m.id);
+                            let lbl = format!("{} ({})", m.id, m.ctx_label());
+                            if ui.checkbox(&mut included, RichText::new(lbl).monospace().size(11.5)).changed() {
+                                if included {
+                                    self.excluded_sync_models.remove(&m.id);
+                                } else {
+                                    self.excluded_sync_models.insert(m.id.clone());
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Detected Editors & Isolated Strata Configurator
+            ui.group(|ui| {
+                let installed_count = self.detected_editors.iter().filter(|e| e.installed).count();
+                let synced_count = self
+                    .detected_editors
+                    .iter()
+                    .filter(|e| e.installed && e.is_in_sync(&sync_models, &self.prefs.server_url))
+                    .count();
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "EDITORS & AI TOOLS ({installed_count} detected · {synced_count} synced)"
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .strong()
+                        .color(pal.ink_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(!sync_models.is_empty() && installed_count > 0, |ui| {
+                            if pill_button(ui, "Configure All Detected", pal.accent, true, pal)
+                                .on_hover_text("Safely add/sync Strata's isolated provider block in every detected editor")
+                                .clicked()
+                            {
+                                let targets: Vec<EditorId> = self
+                                    .detected_editors
+                                    .iter()
+                                    .filter(|e| e.installed)
+                                    .map(|e| e.id)
+                                    .collect();
+                                let mut ok_n = 0usize;
+                                let mut errs = Vec::new();
+                                for id in targets {
+                                    match configure_editor(id, &sync_models, &self.prefs.server_url) {
+                                        Ok(_) => ok_n += 1,
+                                        Err(e) => errs.push(format!("{}: {e}", id.title())),
+                                    }
+                                }
+                                self.rescan_editors();
+                                if errs.is_empty() {
+                                    self.notify(
+                                        format!("Configured Strata in {ok_n} detected editor(s) (other providers untouched)."),
+                                        pal.accent,
+                                    );
+                                } else {
+                                    self.notify(format!("Synced {ok_n}; errors: {}", errs.join(" | ")), pal.warn);
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut self.show_undetected_editors, "Show undetected");
+                    });
+                });
+
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(pal.surface_2)
+                    .stroke(Stroke::new(1.0_f32, pal.line_soft))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Strict isolation guarantee: Strata-UI only writes its own `strata` / `strata-local` provider block (and saves a `.strata-bak-*` backup before modifying any file). Basalt, GitHub Copilot, Claude, Gemini, OpenRouter, MCP servers, comments, and default models are never modified.",
+                            )
+                            .size(11.5)
+                            .color(pal.ink_soft),
+                        );
+                    });
+
+                ui.add_space(8.0);
+
+                let mut rows = self.detected_editors.clone();
+                rows.sort_by_key(|e| (!e.installed, !e.configured));
+
+                for ed in rows {
+                    if !ed.installed && !self.show_undetected_editors {
+                        continue;
+                    }
+                    let in_sync = ed.is_in_sync(&sync_models, &self.prefs.server_url);
+                    let border_col = if in_sync {
+                        Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 120)
+                    } else if ed.installed && ed.configured {
+                        Color32::from_rgba_unmultiplied(pal.warn.r(), pal.warn.g(), pal.warn.b(), 120)
+                    } else {
+                        pal.line_soft
+                    };
+
+                    egui::Frame::new()
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0_f32, border_col))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(ed.id.title()).size(13.5).strong().color(pal.ink));
+                                if ed.installed {
+                                    status_pill(ui, "DETECTED", pal.info);
+                                } else {
+                                    status_pill(ui, "NOT DETECTED", pal.ink_muted);
+                                }
+                                if in_sync {
+                                    status_pill(
+                                        ui,
+                                        &format!(
+                                            "SYNCED ({} models)",
+                                            ed.configured_models.len().max(if ed.id == EditorId::Codex { 1 } else { 0 })
+                                        ),
+                                        pal.accent,
+                                    );
+                                } else if ed.configured {
+                                    status_pill(
+                                        ui,
+                                        &format!("OUT OF SYNC ({} models)", ed.configured_models.len()),
+                                        pal.warn,
+                                    );
+                                } else {
+                                    status_pill(ui, "NOT CONFIGURED", pal.ink_muted);
+                                }
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_enabled_ui(!sync_models.is_empty(), |ui| {
+                                        let btn_lbl = if in_sync {
+                                            "Re-Sync"
+                                        } else if ed.configured {
+                                            "Update Strata"
+                                        } else {
+                                            "Configure Strata"
+                                        };
+                                        if pill_button(ui, btn_lbl, pal.accent, !in_sync && ed.installed, pal).clicked() {
+                                            match configure_editor(ed.id, &sync_models, &self.prefs.server_url) {
+                                                Ok(msg) => {
+                                                    self.rescan_editors();
+                                                    self.notify(msg, pal.accent);
+                                                }
+                                                Err(e) => self.notify(e, pal.danger),
+                                            }
+                                        }
+                                    });
+                                    if ed.configured
+                                        && ui
+                                            .small_button(RichText::new("Remove Strata").color(pal.danger))
+                                            .on_hover_text("Remove ONLY Strata's own section/extension (leaves all other providers intact)")
+                                            .clicked()
+                                    {
+                                        match remove_editor_strata(ed.id) {
+                                            Ok(msg) => {
+                                                self.rescan_editors();
+                                                self.notify(msg, pal.warn);
+                                            }
+                                            Err(e) => self.notify(e, pal.danger),
+                                        }
+                                    }
+                                    let preview_open = self.preview_editor == Some(ed.id);
+                                    if ui.small_button(if preview_open { "Hide Preview" } else { "Preview" }).clicked() {
+                                        self.preview_editor = if preview_open { None } else { Some(ed.id) };
+                                    }
+                                    if let Some(cmd) = &ed.launch_cmd {
+                                        if ui.small_button("Copy Cmd").on_hover_text(cmd).clicked() {
+                                            ui.ctx().copy_text(cmd.clone());
+                                            self.notify("Copied run command to clipboard.", pal.info);
+                                        }
+                                    }
+                                });
+                            });
+
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!("{}  ·  {}", ed.detection_reason, ed.config_path.display()))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(pal.ink_muted),
+                            );
+                            ui.label(RichText::new(ed.id.isolation_note()).size(11.0).color(pal.ink_soft));
+
+                            if ed.configured {
+                                let url_str = ed.configured_url.as_deref().unwrap_or("-");
+                                let models_str = if ed.configured_models.is_empty() {
+                                    if ed.id == EditorId::Codex {
+                                        "(select via -m <model>)".to_string()
+                                    } else {
+                                        "(none)".to_string()
+                                    }
+                                } else {
+                                    ed.configured_models.join(", ")
+                                };
+                                let ext_note = if ed.id == EditorId::VsCode {
+                                    if ed.vscode_ext_installed {
+                                        " · ext: local.strata-copilot-provider [OK]"
+                                    } else {
+                                        " · ext: local.strata-copilot-provider [MISSING]"
+                                    }
+                                } else {
+                                    ""
+                                };
+                                ui.label(
+                                    RichText::new(format!("URL: {url_str}{ext_note}  ·  Models: {models_str}"))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(if in_sync { pal.accent_text } else { pal.warn }),
+                                );
+                                if let Some(cmd) = &ed.launch_cmd {
+                                    ui.label(RichText::new(format!("Run: {cmd}")).monospace().size(10.5).color(pal.info));
+                                }
+                                if let Some(note) = &ed.setup_note {
+                                    ui.label(RichText::new(format!("Note: {note}")).size(11.0).color(pal.info));
+                                }
+                            }
+
+                            if self.preview_editor == Some(ed.id) {
+                                ui.add_space(4.0);
+                                let snippet = preview_editor_snippet(ed.id, &sync_models, &self.prefs.server_url);
+                                egui::Frame::new()
+                                    .fill(pal.code_bg)
+                                    .inner_margin(egui::Margin::same(8))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(format!("ed_prev_{:?}", ed.id))
+                                            .max_height(180.0)
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(snippet)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(0xD5, 0xDC, 0xE2)),
+                                                );
+                                            });
+                                    });
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+            });
         });
     }
 
@@ -1012,7 +1981,15 @@ impl StrataUiApp {
                 .stroke(Stroke::new(1.0_f32, if dl.error.is_some() { pal.danger } else { pal.accent }))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("[{}/{}] {}  ·  {}", dl.current_idx, dl.total_files, dl.current_file, dl.phase)).monospace().strong().color(pal.ink));
+                        ui.label(
+                            RichText::new(format!(
+                                "[{}/{}] {}  ·  {}",
+                                dl.current_idx, dl.total_files, dl.current_file, dl.phase
+                            ))
+                            .monospace()
+                            .strong()
+                            .color(pal.ink),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if dl.active {
                                 if pill_button(ui, "Cancel", pal.danger, false, pal).clicked() {
@@ -1025,13 +2002,22 @@ impl StrataUiApp {
                                     let mtp_p = dl.completed_files.iter().find(|(r, _)| *r == BundleRole::Mtp).map(|(_, p)| p.as_path());
                                     let vis_p = dl.completed_files.iter().find(|(r, _)| *r == BundleRole::Vision).map(|(_, p)| p.as_path());
                                     if let Some(mp) = main_p {
-                                        match create_profile_from_bundle(&self.root_path(), &self.bundle_profile_slug, mp, ple_p, mtp_p, vis_p, self.server_port()) {
+                                        match create_profile_from_bundle(
+                                            &self.root_path(),
+                                            &self.bundle_profile_slug,
+                                            mp,
+                                            ple_p,
+                                            mtp_p,
+                                            vis_p,
+                                            self.server_port(),
+                                        ) {
                                             Ok(created) => {
                                                 let fname = created.file_name().unwrap_or_default().to_string_lossy().to_string();
                                                 self.prefs.selected_profile = fname.clone();
                                                 save_prefs(&self.prefs);
                                                 self.refresh_profiles_and_backups();
                                                 self.load_selected_profile();
+                                                self.rescan_editors();
                                                 self.notify(format!("Created & selected {fname}!"), pal.accent);
                                             }
                                             Err(e) => self.notify(e, pal.danger),
@@ -1047,7 +2033,16 @@ impl StrataUiApp {
                         let frac = (dl.downloaded_bytes as f64 / dl.total_bytes as f64).clamp(0.0, 1.0) as f32;
                         let done_g = dl.downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                         let tot_g = dl.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                        ui.label(RichText::new(format!("{done_g:.2} / {tot_g:.2} GiB ({:.1}%) · {:.1} MiB/s", frac * 100.0, dl.speed_mib_s)).monospace().size(11.0).color(pal.ink_soft));
+                        ui.label(
+                            RichText::new(format!(
+                                "{done_g:.2} / {tot_g:.2} GiB ({:.1}%) · {:.1} MiB/s",
+                                frac * 100.0,
+                                dl.speed_mib_s
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.ink_soft),
+                        );
                         draw_capsule_bar(ui, frac, pal.accent, pal, 5.0);
                     }
                     if let Some(err) = &dl.error {
@@ -1057,20 +2052,39 @@ impl StrataUiApp {
             ui.add_space(6.0);
         }
 
-        // Search + Quick Presets
+        // Surface HF API / network errors (previously silent)
+        if let Some(err) = self.hf.search_error.lock().unwrap().clone() {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 24))
+                .stroke(Stroke::new(1.0_f32, pal.danger))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("Hugging Face error: {err}")).monospace().size(11.5).color(pal.danger));
+                });
+            ui.add_space(6.0);
+        }
+
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Search HF:").strong().color(pal.ink_soft));
             let resp = ui.add(egui::TextEdit::singleline(&mut self.hf_query).desired_width(220.0));
-            egui::ComboBox::from_id_salt("st_hf_sort").selected_text(&self.hf_sort).width(105.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.hf_sort, "downloads".into(), "downloads");
-                ui.selectable_value(&mut self.hf_sort, "lastModified".into(), "lastModified");
-                ui.selectable_value(&mut self.hf_sort, "likes".into(), "likes");
-            });
+            egui::ComboBox::from_id_salt("st_hf_sort")
+                .selected_text(&self.hf_sort)
+                .width(105.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.hf_sort, "downloads".into(), "downloads");
+                    ui.selectable_value(&mut self.hf_sort, "lastModified".into(), "lastModified");
+                    ui.selectable_value(&mut self.hf_sort, "likes".into(), "likes");
+                });
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if pill_button(ui, "Search", pal.accent, true, pal).clicked() || enter {
                 self.hf.search(self.hf_query.clone(), &self.hf_sort);
             }
-            for (lbl, q) in [("strata-engine", "strata-engine"), ("Uncensored Strata", "Uncensored-Strata"), ("ISTA-DASLab", "ISTA-DASLab")] {
+            for (lbl, q) in [
+                ("strata-engine", "strata-engine"),
+                ("Uncensored Strata", "Uncensored-Strata"),
+                ("ISTA-DASLab", "ISTA-DASLab"),
+            ] {
                 if ui.small_button(lbl).clicked() {
                     self.hf_query = q.into();
                     self.hf.search(q.into(), &self.hf_sort);
@@ -1093,7 +2107,13 @@ impl StrataUiApp {
                     for r in &repos {
                         let sel = selected.as_deref() == Some(r.id.as_str());
                         if ui
-                            .selectable_label(sel, RichText::new(format!("{}   ↓{} ♥{}", r.id, r.downloads, r.likes)).monospace().size(11.5).color(if sel { pal.accent } else { pal.ink }))
+                            .selectable_label(
+                                sel,
+                                RichText::new(format!("{}   ↓{} ♥{}", r.id, r.downloads, r.likes))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(if sel { pal.accent } else { pal.ink }),
+                            )
                             .clicked()
                         {
                             self.bundle_profile_slug = r.id.split('/').next_back().unwrap_or("custom").to_ascii_lowercase();
@@ -1164,37 +2184,302 @@ impl StrataUiApp {
         });
     }
 
-    fn render_build_git_page(&mut self, ui: &mut egui::Ui, pal: Palette) {
+    fn render_build_settings_page(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let req_missing = {
+            let rep = self.prereqs.report.lock().unwrap();
+            if rep.scanned { rep.missing_required().len() } else { 0 }
+        };
+        let prereq_lbl = if req_missing > 0 {
+            format!("Prerequisites ({req_missing} missing)")
+        } else {
+            "Prerequisites".to_string()
+        };
+
+        ui.horizontal(|ui| {
+            if subtab_button(ui, "Build & Git", self.system_tab == SystemSubTab::BuildGit, pal).clicked() {
+                self.system_tab = SystemSubTab::BuildGit;
+            }
+            if subtab_button(ui, &prereq_lbl, self.system_tab == SystemSubTab::Prerequisites, pal).clicked() {
+                self.system_tab = SystemSubTab::Prerequisites;
+            }
+            if subtab_button(ui, "Preferences & Backups", self.system_tab == SystemSubTab::PrefsBackups, pal).clicked() {
+                self.system_tab = SystemSubTab::PrefsBackups;
+                self.refresh_profiles_and_backups();
+            }
+        });
+        ui.add_space(6.0);
+
+        match self.system_tab {
+            SystemSubTab::BuildGit => self.render_build_git_section(ui, pal),
+            SystemSubTab::Prerequisites => self.render_prerequisites_section(ui, pal),
+            SystemSubTab::PrefsBackups => self.render_prefs_backups_section(ui, pal),
+        }
+    }
+
+    fn render_prerequisites_section(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let rep = self.prereqs.report.lock().unwrap().clone();
+        let scanning = self.prereqs.scanning.load(Ordering::SeqCst);
+        let installing = self.prereqs.installing.load(Ordering::SeqCst);
+        let status_txt = self.prereqs.install_status.lock().unwrap().clone();
+
+        egui::ScrollArea::vertical().id_salt("prereqs_scroll").show(ui, |ui| {
+            // Top summary & package manager bar
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("PREREQUISITES FOR SOURCE BUILDING & MODEL CONVERSION")
+                            .monospace()
+                            .size(11.5)
+                            .strong()
+                            .color(pal.ink_muted),
+                    );
+                    let pm_badge = if let Some(v) = &rep.pkg_manager_version {
+                        format!("{} · {} ({})", rep.os_label, rep.pkg_manager_label, v)
+                    } else if rep.scanned {
+                        format!("{} · {}", rep.os_label, rep.pkg_manager_label)
+                    } else {
+                        "Scanning...".into()
+                    };
+                    status_pill(
+                        ui,
+                        &pm_badge,
+                        if rep.pkg_manager_available { pal.accent } else { pal.warn },
+                    );
+                    if scanning || installing {
+                        ui.spinner();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let missing_req_tasks: Vec<(String, prereqs::InstallPlan)> = rep
+                            .items
+                            .iter()
+                            .filter(|i| i.required && !i.installed)
+                            .filter_map(|i| i.install_plan.clone().map(|p| (i.name.clone(), p)))
+                            .collect();
+                        if !missing_req_tasks.is_empty() {
+                            ui.add_enabled_ui(!installing && !scanning, |ui| {
+                                if pill_button(
+                                    ui,
+                                    &format!("Install Missing Required ({})", missing_req_tasks.len()),
+                                    pal.accent,
+                                    true,
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    self.prereqs.install_plans(
+                                        self.root_path(),
+                                        missing_req_tasks,
+                                        self.prereq_visible_console,
+                                    );
+                                }
+                            });
+                        }
+                        ui.add_enabled_ui(!scanning && !installing, |ui| {
+                            if pill_button(ui, "Rescan", pal.info, false, pal).clicked() {
+                                self.prereqs.scan_async(self.root_path());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.prereq_visible_console,
+                        RichText::new("Run installers in visible console window (recommended for winget / UAC / brew / sudo)")
+                            .size(11.5)
+                            .color(pal.ink_soft),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Status: {status_txt}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(if installing { pal.warn } else { pal.ink_muted }),
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Checked automatically on launch. Uses winget on Windows, Homebrew (brew) on macOS, native apt/dnf/pacman/zypper on Linux, and Strata's .venv pip for Python GGUF/PyTorch/TensorFlow converters.",
+                    )
+                    .size(11.0)
+                    .color(pal.ink_muted),
+                );
+            });
+
+            if !rep.scanned {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Checking installed compilers, CUDA SDK, Python, and conversion packages...").color(pal.ink_soft));
+                });
+                return;
+            }
+
+            ui.add_space(8.0);
+            for cat in [
+                PrereqCategory::SourceBuild,
+                PrereqCategory::Runtime,
+                PrereqCategory::ModelConversion,
+            ] {
+                ui.group(|ui| {
+                    ui.label(RichText::new(cat.title()).monospace().size(11.0).strong().color(pal.ink_muted));
+                    ui.add_space(4.0);
+
+                    for item in rep.items.iter().filter(|i| i.category == cat) {
+                        let border_col = if item.installed {
+                            pal.line_soft
+                        } else if item.required {
+                            Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 120)
+                        } else {
+                            Color32::from_rgba_unmultiplied(pal.warn.r(), pal.warn.g(), pal.warn.b(), 90)
+                        };
+                        egui::Frame::new()
+                            .fill(pal.surface)
+                            .stroke(Stroke::new(1.0_f32, border_col))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&item.name).size(13.0).strong().color(pal.ink));
+                                    if item.installed {
+                                        status_pill(ui, "OK", pal.accent);
+                                    } else if item.required {
+                                        status_pill(ui, "MISSING (REQUIRED)", pal.danger);
+                                    } else {
+                                        status_pill(ui, "OPTIONAL", pal.warn);
+                                    }
+                                    ui.label(RichText::new(&item.purpose).size(11.5).color(pal.ink_soft));
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if let Some(plan) = &item.install_plan {
+                                            if !item.installed {
+                                                ui.add_enabled_ui(!installing && !scanning, |ui| {
+                                                    if pill_button(ui, "Install", pal.accent, item.required, pal).clicked() {
+                                                        self.prereqs.install_item(
+                                                            self.root_path(),
+                                                            item.clone(),
+                                                            self.prereq_visible_console,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                            if ui
+                                                .small_button("Copy Cmd")
+                                                .on_hover_text(&plan.display_cmd)
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(plan.display_cmd.clone());
+                                                self.notify(format!("Copied install command for {}", item.name), pal.info);
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.label(
+                                    RichText::new(&item.detail)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(if item.installed { pal.accent_text } else { pal.ink_muted }),
+                                );
+                                if !item.installed {
+                                    if let Some(plan) = &item.install_plan {
+                                        ui.label(
+                                            RichText::new(format!("Cmd: {}", plan.display_cmd))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(pal.ink_muted),
+                                        );
+                                    }
+                                }
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
+            let log_lines: Vec<String> = self.prereqs.install_logs.lock().unwrap().iter().cloned().collect();
+            if !log_lines.is_empty() {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("INSTALLER LOG").monospace().size(11.0).strong().color(pal.ink_muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear").clicked() {
+                                self.prereqs.install_logs.lock().unwrap().clear();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(pal.code_bg)
+                        .inner_margin(egui::Margin::same(8))
+                        .corner_radius(CornerRadius::same(6))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("prereq_logs_scroll")
+                                .max_height(150.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for l in &log_lines {
+                                        let col = if l.contains("ERROR") {
+                                            pal.danger
+                                        } else if l.contains("===") {
+                                            pal.accent
+                                        } else {
+                                            Color32::from_rgb(0xC7, 0xCD, 0xD3)
+                                        };
+                                        ui.label(RichText::new(l).monospace().size(11.0).color(col));
+                                    }
+                                });
+                        });
+                });
+            }
+        });
+    }
+
+    fn render_build_git_section(&mut self, ui: &mut egui::Ui, pal: Palette) {
         let gi = self.proc_mgr.git_info.lock().unwrap().clone();
         let busy = self.proc_mgr.build_running.load(Ordering::SeqCst);
         let status_txt = self.proc_mgr.build_status.lock().unwrap().clone();
 
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("STRATA REPOSITORY & ENGINE BUILDER").monospace().size(11.0).strong().color(pal.ink_muted));
+                ui.label(
+                    RichText::new("STRATA REPOSITORY & CUDA ENGINE BUILDER")
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(pal.ink_muted),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("Status: {status_txt}")).monospace().size(11.5).color(if busy { pal.warn } else { pal.ink_soft }));
+                    ui.label(
+                        RichText::new(format!("Status: {status_txt}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(if busy { pal.warn } else { pal.ink_soft }),
+                    );
                 });
             });
             ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Strata Folder:").monospace().color(pal.ink_soft));
-                let r = ui.add(egui::TextEdit::singleline(&mut self.prefs.strata_root).desired_width(300.0));
-                if r.lost_focus() {
-                    let p = self.root_path();
-                    self.apply_new_strata_root(p, pal);
-                }
-                if ui.button("Browse Existing...").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.apply_new_strata_root(dir, pal);
-                    }
+            // Read-only Strata folder with jump link to canonical Preferences editor
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Folder: {}", self.prefs.strata_root)).monospace().size(11.5).color(pal.ink_soft));
+                if ui.small_button("Change in Prefs").clicked() {
+                    self.system_tab = SystemSubTab::PrefsBackups;
                 }
             });
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Git Repo URL: ").monospace().color(pal.ink_soft));
-                if ui.add(egui::TextEdit::singleline(&mut self.prefs.git_repo_url).hint_text(OFFICIAL_STRATA_REPO).desired_width(320.0)).changed() {
+                ui.label(RichText::new("Git Repo URL:").monospace().color(pal.ink_soft));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.prefs.git_repo_url)
+                            .hint_text(OFFICIAL_STRATA_REPO)
+                            .desired_width(320.0),
+                    )
+                    .changed()
+                {
                     save_prefs(&self.prefs);
                 }
                 ui.label("Branch:");
@@ -1210,53 +2495,114 @@ impl StrataUiApp {
 
             ui.add_space(4.0);
             if gi.is_repo {
-                let behind = gi.behind.map(|n| if n == 0 { "up to date".into() } else { format!("{n} behind origin") }).unwrap_or_else(|| "fetch to check".into());
-                ui.label(RichText::new(format!("Branch: {} @ {} ({behind}) · Origin: {}", gi.branch, gi.commit, gi.remote_url)).monospace().size(11.5).color(pal.ink));
+                let behind = gi
+                    .behind
+                    .map(|n| if n == 0 { "up to date".into() } else { format!("{n} behind origin") })
+                    .unwrap_or_else(|| "fetch to check".into());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Branch: {} @ {} ({behind}) · {}", gi.branch, gi.commit, gi.remote_url))
+                            .monospace()
+                            .size(11.5)
+                            .color(pal.ink),
+                    );
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ui.small_button("Check Updates").on_hover_text("git fetch origin").clicked() {
+                            self.proc_mgr.refresh_git_and_toolchain(self.root_path(), true);
+                        }
+                    });
+                });
                 if !gi.subject.is_empty() {
                     ui.label(RichText::new(format!("HEAD: {}", gi.subject)).monospace().size(11.0).color(pal.ink_muted));
                 }
             } else {
-                ui.label(RichText::new("Folder is not a git repo — pick an existing Strata install or click Clone Repo.").color(pal.warn));
+                ui.label(
+                    RichText::new("Folder is not a git repo — pick an existing Strata folder in Prefs or click Clone Repo.")
+                        .color(pal.warn),
+                );
             }
 
             ui.add_space(4.0);
+            let arch_lbl = if gi.cuda_archs.is_empty() {
+                "GPU sm_auto".to_string()
+            } else {
+                format!(
+                    "GPU {}",
+                    gi.cuda_archs.iter().map(|a| format!("sm_{a}")).collect::<Vec<_>>().join(",")
+                )
+            };
             ui.horizontal_wrapped(|ui| {
                 for (name, ok) in [
+                    (arch_lbl.as_str(), !gi.cuda_archs.is_empty()),
                     ("CUDA 13.x nvcc", gi.cuda13_path.is_some()),
                     ("VS 2022 Build Tools", gi.vs2022_vcvars.is_some()),
                     ("Ninja", gi.ninja_path.is_some()),
-                    ("engine/CMakeLists.txt", gi.has_engine_cmake),
+                    ("strata-q4-lite.exe", gi.built_q4lite_exe.is_some()),
+                    ("strata.exe", gi.built_strata_exe.is_some()),
                 ] {
-                    ui.label(RichText::new(format!("[{}] {name}", if ok { "OK" } else { "MISSING" })).monospace().size(11.0).color(if ok { pal.accent_text } else { pal.danger }));
-                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("[{}] {name}", if ok { "OK" } else { "--" }))
+                            .monospace()
+                            .size(11.0)
+                            .color(if ok { pal.accent_text } else { pal.ink_muted }),
+                    );
+                    ui.add_space(6.0);
+                }
+                if gi.cuda13_path.is_none() || gi.vs2022_vcvars.is_none() || gi.ninja_path.is_none() {
+                    if ui
+                        .small_button(RichText::new("Install Missing Prerequisites ->").color(pal.warn))
+                        .clicked()
+                    {
+                        self.system_tab = SystemSubTab::Prerequisites;
+                    }
                 }
             });
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Target:").monospace().size(11.5).color(pal.ink_soft));
+                let mut tgt_changed = false;
+                egui::ComboBox::from_id_salt("st_build_target")
+                    .selected_text(self.prefs.build_target.label())
+                    .width(225.0)
+                    .show_ui(ui, |ui| {
+                        for t in [BuildTarget::Q4Lite, BuildTarget::MainStrata, BuildTarget::Both] {
+                            tgt_changed |= ui.selectable_value(&mut self.prefs.build_target, t, t.label()).changed();
+                        }
+                    });
+                if tgt_changed {
+                    save_prefs(&self.prefs);
+                }
+
                 ui.add_enabled_ui(!busy, |ui| {
                     if !gi.is_repo {
                         if pill_button(ui, "Clone Repo", pal.accent, true, pal).clicked() {
-                            self.proc_mgr.clone_only(self.root_path(), self.prefs.git_repo_url.clone(), self.prefs.git_branch.clone());
+                            self.proc_mgr
+                                .clone_only(self.root_path(), self.prefs.git_repo_url.clone(), self.prefs.git_branch.clone());
                         }
                     } else {
-                        if ui.button("Check Updates (git fetch)").clicked() {
-                            self.proc_mgr.refresh_git_and_toolchain(self.root_path(), true);
-                        }
                         if ui.button("Git Pull").clicked() {
                             self.proc_mgr.git_pull(self.root_path());
                         }
                         let trimmed = self.prefs.git_repo_url.trim();
                         if !trimmed.is_empty() && !gi.remote_url.eq_ignore_ascii_case(trimmed) {
-                            if pill_button(ui, "Switch Origin URL", pal.warn, false, pal).clicked() {
+                            if pill_button(ui, "Switch Origin", pal.warn, false, pal).clicked() {
                                 self.proc_mgr.set_remote_url(self.root_path(), self.prefs.git_repo_url.clone());
                             }
                         }
-                        if pill_button(ui, "Run Strata Updater (--update)", pal.accent, false, pal).clicked() {
+                        if pill_button(ui, "Updater (--update)", pal.info, false, pal)
+                            .on_hover_text("Run START-HERE.bat --update (updates repo + prebuilt component engine)")
+                            .clicked()
+                        {
                             self.proc_mgr.run_strata_updater(self.root_path());
                         }
-                        if pill_button(ui, "Pull & Build Engine from Source", pal.accent, true, pal).clicked() {
-                            self.proc_mgr.build_engine_from_source(self.root_path(), true);
+                        ui.checkbox(&mut self.pull_before_build, "Pull first");
+                        if pill_button(ui, "Build Engine", pal.accent, true, pal)
+                            .on_hover_text("Compile selected CUDA target from source (switches between Local Build / Prebuilt in Models & Profiles)")
+                            .clicked()
+                        {
+                            self.proc_mgr
+                                .build_engine_from_source(self.root_path(), self.prefs.build_target, self.pull_before_build);
                         }
                     }
                 });
@@ -1276,65 +2622,42 @@ impl StrataUiApp {
             .inner_margin(egui::Margin::same(10))
             .corner_radius(CornerRadius::same(8))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    if lines.is_empty() {
-                        ui.label(RichText::new("Git, updater, and CMake/CUDA build output will stream here.").monospace().size(11.5).color(pal.ink_muted));
-                    }
-                    for l in &lines {
-                        let col = if l.contains("ERROR") || l.contains("FAILED") {
-                            pal.danger
-                        } else if l.contains("===") || l.contains("succeeded") {
-                            pal.accent
-                        } else {
-                            Color32::from_rgb(0xC7, 0xCD, 0xD3)
-                        };
-                        ui.label(RichText::new(l).monospace().size(11.5).color(col));
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("build_logs_scroll")
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if lines.is_empty() {
+                            ui.label(
+                                RichText::new("Git, updater, and CMake/CUDA build output will stream here.")
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.ink_muted),
+                            );
+                        }
+                        for l in &lines {
+                            let is_err = l.contains("ERROR")
+                                || l.contains("FAILED")
+                                || l.contains("error C")
+                                || l.contains("fatal error")
+                                || l.contains("nvcc fatal")
+                                || l.contains("CMake Error")
+                                || l.contains("LNK11")
+                                || l.contains("LNK20");
+                            let col = if is_err {
+                                pal.danger
+                            } else if l.contains("===") || l.contains("succeeded") {
+                                pal.accent
+                            } else {
+                                Color32::from_rgb(0xC7, 0xCD, 0xD3)
+                            };
+                            ui.label(RichText::new(l).monospace().size(11.5).color(col));
+                        }
+                    });
             });
     }
 
-    fn render_logs_page(&mut self, ui: &mut egui::Ui, pal: Palette) {
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.log_warnings_only, "Warnings / Errors only");
-            ui.checkbox(&mut self.log_follow, "Auto-scroll");
-            ui.label("Filter:");
-            ui.add(egui::TextEdit::singleline(&mut self.log_filter).desired_width(220.0));
-            if ui.button("Clear").clicked() {
-                self.proc_mgr.local_logs.lock().unwrap().clear();
-            }
-        });
-        ui.add_space(6.0);
-        let lines: Vec<String> = self.proc_mgr.local_logs.lock().unwrap().iter().cloned().collect();
-        let needle = self.log_filter.to_ascii_lowercase();
-        egui::Frame::new()
-            .fill(pal.code_bg)
-            .inner_margin(egui::Margin::same(10))
-            .corner_radius(CornerRadius::same(8))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().stick_to_bottom(self.log_follow).auto_shrink([false, false]).show(ui, |ui| {
-                    for line in &lines {
-                        let is_warn = line.contains("WARN") || line.contains("warn") || line.contains("ERROR") || line.contains("error") || line.contains("[err]");
-                        if self.log_warnings_only && !is_warn {
-                            continue;
-                        }
-                        if !needle.is_empty() && !line.to_ascii_lowercase().contains(&needle) {
-                            continue;
-                        }
-                        let col = if line.contains("ERROR") || line.contains("error") {
-                            pal.danger
-                        } else if is_warn {
-                            pal.warn
-                        } else {
-                            Color32::from_rgb(0xD5, 0xDC, 0xE2)
-                        };
-                        ui.label(RichText::new(line).monospace().size(11.5).color(col));
-                    }
-                });
-            });
-    }
-
-    fn render_backups_prefs_page(&mut self, ui: &mut egui::Ui, pal: Palette) {
+    fn render_prefs_backups_section(&mut self, ui: &mut egui::Ui, pal: Palette) {
         ui.columns(2, |cols| {
             cols[0].group(|ui| {
                 ui.label(RichText::new("PREFERENCES").monospace().size(11.0).strong().color(pal.ink_muted));
@@ -1373,52 +2696,79 @@ impl StrataUiApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("HF Token:     ");
-                    ch |= ui.add(egui::TextEdit::singleline(&mut self.prefs.hf_token).password(true).hint_text("optional").desired_width(220.0)).changed();
+                    ch |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.prefs.hf_token)
+                                .password(true)
+                                .hint_text("optional")
+                                .desired_width(220.0),
+                        )
+                        .changed();
                 });
-                ch |= ui.checkbox(&mut self.prefs.stop_on_exit, "Stop managed Strata when closing this window").changed();
+                ch |= ui
+                    .checkbox(&mut self.prefs.stop_on_exit, "Stop managed Strata when closing this window")
+                    .changed();
                 if ch {
                     save_prefs(&self.prefs);
                 }
             });
 
             cols[1].group(|ui| {
-                ui.label(RichText::new("BACKUP & RESTORE STRATA PROFILES").monospace().size(11.0).strong().color(pal.ink_muted));
+                ui.label(
+                    RichText::new("STRATA PROFILE BACKUP & RESTORE")
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(pal.ink_muted),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Backs up only terminal/strata-*.json profiles (editor configs stay isolated in Editors).")
+                        .size(11.0)
+                        .color(pal.ink_muted),
+                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Label:");
-                    ui.add(egui::TextEdit::singleline(&mut self.backup_label).hint_text("e.g. compact-pdl-tuned").desired_width(170.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.backup_label)
+                            .hint_text("e.g. compact-pdl-tuned")
+                            .desired_width(170.0),
+                    );
                     if pill_button(ui, "Save Backup", pal.accent, true, pal).clicked() {
-                        match create_backup(&self.root_path(), &self.backup_label, self.backup_include_companions) {
+                        match create_backup(&self.root_path(), &self.backup_label) {
                             Ok(p) => {
                                 self.backup_label.clear();
                                 self.refresh_profiles_and_backups();
-                                self.notify(format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy()), pal.accent);
+                                self.notify(
+                                    format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy()),
+                                    pal.accent,
+                                );
                             }
                             Err(e) => self.notify(e, pal.danger),
                         }
                     }
                 });
-                ui.checkbox(&mut self.backup_include_companions, "Include Hermes + Zed + OpenCode configs in backup");
-                ui.checkbox(&mut self.restore_companions, "Also restore companion configs on restore");
                 ui.horizontal(|ui| {
-                    if ui.button("Export Backup to File...").clicked() {
-                        if let Some(dest) = rfd::FileDialog::new().set_file_name("strata-settings-backup.json").add_filter("JSON", &["json"]).save_file() {
-                            match create_backup(&self.root_path(), "export-tmp", self.backup_include_companions).and_then(|tmp| {
-                                let r = fs::copy(&tmp, &dest).map_err(|e| e.to_string());
-                                let _ = fs::remove_file(&tmp);
-                                r
-                            }) {
-                                Ok(_) => self.notify(format!("Exported to {}", dest.display()), pal.accent),
+                    if ui.button("Export to File...").clicked() {
+                        if let Some(dest) = rfd::FileDialog::new()
+                            .set_file_name("strata-profiles-backup.json")
+                            .add_filter("JSON", &["json"])
+                            .save_file()
+                        {
+                            match export_backup_to(&self.root_path(), &dest, &self.backup_label) {
+                                Ok(()) => self.notify(format!("Exported to {}", dest.display()), pal.accent),
                                 Err(e) => self.notify(e, pal.danger),
                             }
                         }
                     }
-                    if ui.button("Load Custom Profile / Backup...").clicked() {
+                    if ui.button("Import Profile / Backup...").clicked() {
                         if let Some(src) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                            match restore_backup(&self.root_path(), &src, self.restore_companions) {
+                            match restore_backup(&self.root_path(), &src) {
                                 Ok(msg) => {
                                     self.refresh_profiles_and_backups();
                                     self.load_selected_profile();
+                                    self.rescan_editors();
                                     self.notify(msg, pal.accent);
                                 }
                                 Err(e) => self.notify(e, pal.danger),
@@ -1428,7 +2778,7 @@ impl StrataUiApp {
                 });
                 ui.separator();
                 let snaps = self.backups.clone();
-                egui::ScrollArea::vertical().id_salt("st_backups_scroll").max_height(210.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("st_backups_scroll").max_height(240.0).show(ui, |ui| {
                     if snaps.is_empty() {
                         ui.label(RichText::new("No backups saved yet.").color(pal.ink_muted));
                     }
@@ -1437,16 +2787,22 @@ impl StrataUiApp {
                             ui.label(RichText::new(&b.name).monospace().size(11.0).color(pal.ink_soft));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("Restore").clicked() {
-                                    match restore_backup(&self.root_path(), &b.path, self.restore_companions) {
+                                    match restore_backup(&self.root_path(), &b.path) {
                                         Ok(msg) => {
                                             self.refresh_profiles_and_backups();
                                             self.load_selected_profile();
+                                            self.rescan_editors();
                                             self.notify(msg, pal.accent);
                                         }
                                         Err(e) => self.notify(e, pal.danger),
                                     }
                                 }
-                                ui.label(RichText::new(format!("{} KB", (b.size_bytes + 1023) / 1024)).monospace().size(10.5).color(pal.ink_muted));
+                                ui.label(
+                                    RichText::new(format!("{} KB", (b.size_bytes + 1023) / 1024))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.ink_muted),
+                                );
                             });
                         });
                     }
@@ -1462,11 +2818,23 @@ impl eframe::App for StrataUiApp {
         let pal = palette(self.prefs.dark_mode);
         let snap = self.telemetry.lock().unwrap().clone();
 
+        // Clear expired toast so snap.action_message (Unload / VRAM reserve) is never permanently hidden
+        if let Some((_, _, at)) = &self.toast {
+            if at.elapsed() >= Duration::from_secs(7) {
+                self.toast = None;
+            }
+        }
+
         egui::SidePanel::left("strata_sidebar")
             .resizable(true)
-            .default_width(256.0)
+            .default_width(252.0)
             .width_range(190.0..=420.0)
-            .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(12, 10)).stroke(Stroke::new(1.0_f32, pal.line_soft)))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.sidebar)
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .stroke(Stroke::new(1.0_f32, pal.line_soft)),
+            )
             .show(ctx, |ui| self.render_sidebar(ctx, ui, &snap, pal));
 
         egui::CentralPanel::default()
@@ -1482,7 +2850,7 @@ impl eframe::App for StrataUiApp {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Port {} is currently serving '{svc}' (not Strata). Strata-UI will not attach to or stop it. Use port 8081 for Strata in Profiles & Flags / Backups & Prefs.",
+                                    "Port {} is currently serving '{svc}' (not Strata). Strata-UI will not attach to or stop it. Use port 8081 for Strata in Models & Profiles / Build & Settings.",
                                     self.server_port()
                                 ))
                                 .monospace()
@@ -1493,14 +2861,55 @@ impl eframe::App for StrataUiApp {
                     ui.add_space(6.0);
                 }
 
-                // Top toast / status strip
-                if let Some((msg, col, at)) = &self.toast {
-                    if at.elapsed() < Duration::from_secs(7) {
-                        ui.horizontal(|ui| {
-                            status_pill(ui, msg, *col);
-                        });
+                // Launch-time missing required prerequisites banner (shown only if something required is absent)
+                if !self.prereq_banner_dismissed {
+                    let missing_names: Vec<String> = {
+                        let rep = self.prereqs.report.lock().unwrap();
+                        if rep.scanned {
+                            rep.missing_required().into_iter().map(|i| i.name.clone()).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !missing_names.is_empty() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(pal.warn.r(), pal.warn.g(), pal.warn.b(), 24))
+                            .stroke(Stroke::new(1.0_f32, pal.warn))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Missing {} prerequisite(s) for source builds / runtime: {}",
+                                            missing_names.len(),
+                                            missing_names.join(", ")
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.warn),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Dismiss").clicked() {
+                                            self.prereq_banner_dismissed = true;
+                                        }
+                                        if pill_button(ui, "Open Prerequisites", pal.accent, false, pal).clicked() {
+                                            self.page = Page::BuildSettings;
+                                            self.system_tab = SystemSubTab::Prerequisites;
+                                        }
+                                    });
+                                });
+                            });
                         ui.add_space(6.0);
                     }
+                }
+
+                // Top toast / async action strip
+                if let Some((msg, col, _)) = &self.toast {
+                    ui.horizontal(|ui| {
+                        status_pill(ui, msg, *col);
+                    });
+                    ui.add_space(6.0);
                 } else if let Some(msg) = &snap.action_message {
                     ui.horizontal(|ui| {
                         status_pill(ui, msg, if snap.action_busy { pal.warn } else { pal.accent });
@@ -1511,11 +2920,10 @@ impl eframe::App for StrataUiApp {
                 match self.page {
                     Page::Monitor => self.render_monitor_page(ui, &snap, pal),
                     Page::Chat => self.render_chat_page(ui, &snap, pal),
-                    Page::Profiles => self.render_profiles_page(ui, pal),
+                    Page::ModelsProfiles => self.render_models_profiles_page(ui, &snap, pal),
+                    Page::Editors => self.render_editors_page(ui, &snap, pal),
                     Page::HfBundles => self.render_hf_bundles_page(ui, pal),
-                    Page::BuildGit => self.render_build_git_page(ui, pal),
-                    Page::Logs => self.render_logs_page(ui, pal),
-                    Page::BackupsPrefs => self.render_backups_prefs_page(ui, pal),
+                    Page::BuildSettings => self.render_build_settings_page(ui, pal),
                 }
             });
     }
@@ -1526,6 +2934,22 @@ impl eframe::App for StrataUiApp {
             self.proc_mgr.stop_strata(self.server_port());
         }
     }
+}
+
+fn subtab_button(ui: &mut egui::Ui, label: &str, active: bool, pal: Palette) -> egui::Response {
+    let bg = if active { pal.accent_tint } else { pal.surface };
+    let fg = if active { pal.accent_text } else { pal.ink_soft };
+    let stroke = if active {
+        Stroke::new(1.0_f32, pal.accent)
+    } else {
+        Stroke::new(1.0_f32, pal.line_soft)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).strong().color(fg))
+            .fill(bg)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8)),
+    )
 }
 
 fn parse_port(url: &str) -> u16 {

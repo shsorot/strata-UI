@@ -17,6 +17,25 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildTarget {
+    #[default]
+    Q4Lite,
+    MainStrata,
+    Both,
+}
+
+impl BuildTarget {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BuildTarget::Q4Lite => "strata-q4-lite (.strata Qwen4)",
+            BuildTarget::MainStrata => "strata (GGUF / Flash-Next)",
+            BuildTarget::Both => "Both (strata-q4-lite + strata)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GitInfo {
     pub is_repo: bool,
@@ -26,9 +45,13 @@ pub struct GitInfo {
     pub subject: String,
     pub behind: Option<usize>,
     pub has_engine_cmake: bool,
+    pub has_q4lite_cmake: bool,
     pub cuda13_path: Option<String>,
     pub vs2022_vcvars: Option<String>,
     pub ninja_path: Option<String>,
+    pub cuda_archs: Vec<u32>,
+    pub built_q4lite_exe: Option<String>,
+    pub built_strata_exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,14 +115,14 @@ fn pipe_reader<R: std::io::Read + Send + 'static>(
     buf: Arc<Mutex<VecDeque<String>>>,
     prefix: &'static str,
     cap: usize,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let br = BufReader::new(reader);
         for line in br.lines().map_while(Result::ok) {
             let ts = Local::now().format("%H:%M:%S");
             push_log(&buf, format!("[{ts}]{prefix} {line}"), cap);
         }
-    });
+    })
 }
 
 fn kill_tree(pid: u32) {
@@ -565,41 +588,29 @@ impl ProcessManager {
     }
 
     pub fn refresh_git_and_toolchain(&self, root: PathBuf, do_fetch: bool) {
+        if do_fetch && self.build_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let info_arc = self.git_info.clone();
         let logs = self.build_logs.clone();
         let status = self.build_status.clone();
+        let running = self.build_running.clone();
+        let pid_arc = self.build_pid.clone();
         thread::spawn(move || {
             if do_fetch {
                 *status.lock().unwrap() = "Fetching origin...".into();
-                let _ = run_cmd_capture(&root, "git", &["-c", "http.sslBackend=openssl", "fetch", "origin"]);
+                let ts = Local::now().format("%H:%M:%S");
+                push_log(&logs, format!("[{ts}] === git fetch origin ==="), 1500);
+                let _ = spawn_and_stream(
+                    &root,
+                    "git",
+                    &["-c", "http.sslBackend=openssl", "fetch", "origin"],
+                    &pid_arc,
+                    &logs,
+                );
+                pid_arc.store(0, Ordering::SeqCst);
             }
-            let mut gi = GitInfo::default();
-            gi.is_repo = root.join(".git").exists();
-            gi.has_engine_cmake = root.join("engine").join("CMakeLists.txt").exists();
-            if gi.is_repo {
-                gi.remote_url = run_cmd_capture(&root, "git", &["remote", "get-url", "origin"])
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                gi.branch = run_cmd_capture(&root, "git", &["rev-parse", "--abbrev-ref", "HEAD"])
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                gi.commit = run_cmd_capture(&root, "git", &["rev-parse", "--short", "HEAD"])
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                gi.subject = run_cmd_capture(&root, "git", &["log", "-1", "--pretty=%s"])
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if let Some(cnt) = run_cmd_capture(&root, "git", &["rev-list", "--count", "HEAD..@{u}"]) {
-                    gi.behind = cnt.trim().parse::<usize>().ok();
-                }
-            }
-            gi.cuda13_path = detect_cuda13_root().map(|p| p.display().to_string());
-            gi.vs2022_vcvars = detect_vcvars64().map(|p| p.display().to_string());
-            gi.ninja_path = detect_ninja().map(|p| p.display().to_string());
+            let gi = collect_git_info(&root);
 
             if do_fetch {
                 let ts = Local::now().format("%H:%M:%S");
@@ -614,34 +625,53 @@ impl ProcessManager {
                     1500,
                 );
                 *status.lock().unwrap() = "Ready".into();
+                running.store(false, Ordering::SeqCst);
             }
             *info_arc.lock().unwrap() = gi;
         });
     }
 
     pub fn set_remote_url(&self, root: PathBuf, new_url: String) {
+        if self.build_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let running = self.build_running.clone();
+        let pid_arc = self.build_pid.clone();
         let info_arc = self.git_info.clone();
         let logs = self.build_logs.clone();
         let status = self.build_status.clone();
         thread::spawn(move || {
             let trimmed = new_url.trim().to_string();
             if trimmed.is_empty() {
+                running.store(false, Ordering::SeqCst);
                 return;
             }
+            *status.lock().unwrap() = "Updating git origin...".into();
             let ts = Local::now().format("%H:%M:%S");
             let ok = run_cmd_capture(&root, "git", &["remote", "set-url", "origin", &trimmed]).is_some()
                 || run_cmd_capture(&root, "git", &["remote", "add", "origin", &trimmed]).is_some();
             if ok {
                 let _ = run_cmd_capture(&root, "git", &["config", "http.sslBackend", "openssl"]);
-                let _ = run_cmd_capture(&root, "git", &["-c", "http.sslBackend=openssl", "fetch", "origin"]);
-                push_log(&logs, format!("[{ts}] Switched origin -> {trimmed}"), 1500);
+                push_log(&logs, format!("[{ts}] === Switched origin -> {trimmed}; fetching... ==="), 1500);
+                let _ = spawn_and_stream(
+                    &root,
+                    "git",
+                    &["-c", "http.sslBackend=openssl", "fetch", "origin"],
+                    &pid_arc,
+                    &logs,
+                );
                 let mut gi = info_arc.lock().unwrap().clone();
                 gi.remote_url = trimmed;
+                if let Some(cnt) = run_cmd_capture(&root, "git", &["rev-list", "--count", "HEAD..@{u}"]) {
+                    gi.behind = cnt.trim().parse::<usize>().ok();
+                }
                 *info_arc.lock().unwrap() = gi;
                 *status.lock().unwrap() = "Origin updated".into();
             } else {
                 *status.lock().unwrap() = "Failed to switch origin".into();
             }
+            pid_arc.store(0, Ordering::SeqCst);
+            running.store(false, Ordering::SeqCst);
         });
     }
 
@@ -743,8 +773,8 @@ impl ProcessManager {
         });
     }
 
-    /// Builds Strata's C++/CUDA engine from source under `<root>/engine`.
-    pub fn build_engine_from_source(&self, root: PathBuf, do_pull: bool) {
+    /// Builds Strata's C++/CUDA engine(s) from source under `<root>/engine`.
+    pub fn build_engine_from_source(&self, root: PathBuf, target: BuildTarget, do_pull: bool) {
         if self.build_running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -752,6 +782,7 @@ impl ProcessManager {
         let pid_arc = self.build_pid.clone();
         let logs = self.build_logs.clone();
         let status = self.build_status.clone();
+        let info_arc = self.git_info.clone();
         thread::spawn(move || {
             let ts = Local::now().format("%H:%M:%S");
             if do_pull && root.join(".git").exists() {
@@ -769,9 +800,17 @@ impl ProcessManager {
             }
 
             let engine_dir = root.join("engine");
-            if !engine_dir.join("CMakeLists.txt").exists() {
+            let engine_cmake = engine_dir.join("CMakeLists.txt");
+            if !engine_cmake.exists() {
                 push_log(&logs, format!("ERROR: {}\\CMakeLists.txt not found.", engine_dir.display()), 1500);
                 *status.lock().unwrap() = "engine/CMakeLists.txt not found".into();
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
+            let q4lite_src = engine_dir.join("src").join("q4lite");
+            if matches!(target, BuildTarget::Q4Lite | BuildTarget::Both) && !q4lite_src.join("CMakeLists.txt").exists() {
+                push_log(&logs, format!("ERROR: {}\\CMakeLists.txt not found.", q4lite_src.display()), 1500);
+                *status.lock().unwrap() = "engine/src/q4lite/CMakeLists.txt not found".into();
                 running.store(false, Ordering::SeqCst);
                 return;
             }
@@ -787,7 +826,8 @@ impl ProcessManager {
                 running.store(false, Ordering::SeqCst);
                 return;
             };
-            let ninja_dir = detect_ninja().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let ninja_exe = detect_ninja();
+            let ninja_dir = ninja_exe.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
             let cmake_dir = ninja_dir
                 .as_ref()
                 .and_then(|nd| nd.parent())
@@ -801,31 +841,106 @@ impl ProcessManager {
             if let Some(nd) = &ninja_dir {
                 extra_paths.push(nd.display().to_string());
             }
-            extra_paths.push(format!("{}\\bin", cuda13.display()));
+            for lib_dir in cuda_runtime_lib_dirs(&cuda13) {
+                extra_paths.push(lib_dir);
+            }
 
-            *status.lock().unwrap() = "Building Strata engine from source...".into();
-            push_log(&logs, format!("=== Building {} with CUDA {} ===", engine_dir.display(), cuda13.display()), 1500);
+            let archs = detect_cuda_archs();
+            let archs_str = archs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(";");
+            let jobs = recommended_build_jobs();
+            let cuda_posix = to_cmake_path(&cuda13);
+            let nvcc_posix = format!("{cuda_posix}/bin/nvcc.exe");
+            let engine_posix = to_cmake_path(&engine_dir);
+            let ninja_def = ninja_exe
+                .as_ref()
+                .map(|n| format!(" -DCMAKE_MAKE_PROGRAM=\"{}\"", to_cmake_path(n)))
+                .unwrap_or_default();
 
-            // Write a clean temporary .bat file to avoid Rust's cmd /C embedded-quote escaping (\"...)
-            let bat_path = std::env::temp_dir().join(format!("strata-ui-build-{}.bat", std::process::id()));
-            let bat_body = format!(
+            let build_q4 = matches!(target, BuildTarget::Q4Lite | BuildTarget::Both);
+            let build_main = matches!(target, BuildTarget::MainStrata | BuildTarget::Both);
+
+            if build_q4 {
+                clean_stale_cmake_cache(&engine_dir.join("build-q4lite"), false, &logs);
+            }
+            if build_main {
+                clean_stale_cmake_cache(&engine_dir.join("build"), true, &logs);
+            }
+
+            *status.lock().unwrap() = format!("Building {} (sm_{}, -j {jobs})...", target.label(), archs_str);
+            push_log(
+                &logs,
+                format!(
+                    "=== Building {} | CUDA {} | GPU sm_{} | Jobs {jobs} ===",
+                    target.label(),
+                    cuda13.display(),
+                    archs_str
+                ),
+                1500,
+            );
+
+            let mut script = format!(
                 "@echo off\r\n\
                  setlocal\r\n\
                  call \"{}\" >nul\r\n\
                  if errorlevel 1 exit /b 1\r\n\
                  set \"PATH={};%PATH%\"\r\n\
-                 set \"CUDA_PATH={}\"\r\n\
-                 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=\"{}\" -DCMAKE_CUDA_COMPILER=\"{}\\bin\\nvcc.exe\"\r\n\
-                 if errorlevel 1 exit /b 1\r\n\
-                 cmake --build build\r\n\
-                 exit /b %ERRORLEVEL%\r\n",
+                 set \"CUDA_PATH={}\"\r\n",
                 vcvars.display(),
                 extra_paths.join(";"),
                 cuda13.display(),
-                cuda13.display(),
-                cuda13.display()
             );
-            if let Err(e) = std::fs::write(&bat_path, bat_body) {
+
+            if build_q4 {
+                let q4_src_posix = format!("{engine_posix}/src/q4lite");
+                let q4_bld_posix = format!("{engine_posix}/build-q4lite");
+                let q4_exe_win = engine_dir.join("build-q4lite").join("strata-q4-lite.exe");
+                script.push_str(&format!(
+                    "echo === [strata-q4-lite] Configuring CMake (CUDA archs: {archs_str}) ===\r\n\
+                     cmake -G Ninja -S \"{q4_src_posix}\" -B \"{q4_bld_posix}\" -DCMAKE_BUILD_TYPE=Release \
+                     -DQ4LITE_CUDA_ARCH=\"{archs_str}\" -DQ4LITE_VENDORED_ZSTD=ON -DQ4LITE_BW_Q4=ON \
+                     -DCUDAToolkit_ROOT=\"{cuda_posix}\" -DCMAKE_CUDA_COMPILER=\"{nvcc_posix}\"{ninja_def}\r\n\
+                     if errorlevel 1 exit /b 1\r\n\
+                     echo === [strata-q4-lite] Compiling strata-q4-lite.exe (-j {jobs}) ===\r\n\
+                     cmake --build \"{q4_bld_posix}\" --target strata-q4-lite -j {jobs}\r\n\
+                     if errorlevel 1 (\r\n\
+                       echo === [strata-q4-lite] Retrying interrupted CUDA compile once ===\r\n\
+                       cmake --build \"{q4_bld_posix}\" --target strata-q4-lite -j {jobs}\r\n\
+                       if errorlevel 1 exit /b 1\r\n\
+                     )\r\n\
+                     \"{}\" --version\r\n\
+                     if errorlevel 1 exit /b 1\r\n",
+                    q4_exe_win.display(),
+                ));
+            }
+
+            if build_main {
+                let main_bld_posix = format!("{engine_posix}/build");
+                let main_exe_win = engine_dir.join("build").join("strata.exe");
+                script.push_str(&format!(
+                    "echo === [strata] Configuring CMake (CUDA archs: {archs_str}) ===\r\n\
+                     cmake -G Ninja -S \"{engine_posix}\" -B \"{main_bld_posix}\" -DCMAKE_BUILD_TYPE=Release \
+                     -DGGML_CCACHE=OFF -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
+                     -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_NATIVE_EXPERTS=ON \
+                     -DCMAKE_CUDA_ARCHITECTURES=\"{archs_str}\" \
+                     -DCUDAToolkit_ROOT=\"{cuda_posix}\" -DCMAKE_CUDA_COMPILER=\"{nvcc_posix}\"{ninja_def}\r\n\
+                     if errorlevel 1 exit /b 1\r\n\
+                     echo === [strata] Compiling strata.exe (-j {jobs}) ===\r\n\
+                     cmake --build \"{main_bld_posix}\" --target strata -j {jobs}\r\n\
+                     if errorlevel 1 (\r\n\
+                       echo === [strata] Retrying interrupted CUDA compile once ===\r\n\
+                       cmake --build \"{main_bld_posix}\" --target strata -j {jobs}\r\n\
+                       if errorlevel 1 exit /b 1\r\n\
+                     )\r\n\
+                     \"{}\" --version\r\n\
+                     if errorlevel 1 exit /b 1\r\n",
+                    main_exe_win.display(),
+                ));
+            }
+
+            script.push_str("exit /b 0\r\n");
+
+            let bat_path = std::env::temp_dir().join(format!("strata-ui-build-{}.bat", std::process::id()));
+            if let Err(e) = std::fs::write(&bat_path, script.as_bytes()) {
                 push_log(&logs, format!("ERROR: Failed to write temp build script: {e}"), 1500);
                 *status.lock().unwrap() = format!("Temp script error: {e}");
                 pid_arc.store(0, Ordering::SeqCst);
@@ -835,14 +950,29 @@ impl ProcessManager {
             let bat_str = bat_path.to_string_lossy().to_string();
             let res = spawn_and_stream(&engine_dir, "cmd", &["/D", "/C", "call", &bat_str], &pid_arc, &logs);
             let _ = std::fs::remove_file(&bat_path);
+
+            let ver = extract_project_version(&engine_cmake);
             *status.lock().unwrap() = match res {
                 Ok(0) => {
-                    push_log(&logs, "=== Strata engine build succeeded! ===".into(), 1500);
+                    if build_q4 {
+                        write_local_build_stamp(&engine_dir.join("build-q4lite"), &ver, &archs, &cuda13);
+                    }
+                    if build_main {
+                        write_local_build_stamp(&engine_dir.join("build"), &ver, &archs, &cuda13);
+                    }
+                    push_log(&logs, format!("=== {} build succeeded! ===", target.label()), 1500);
                     "Build succeeded".into()
                 }
-                Ok(c) => format!("Build failed (exit {c})"),
-                Err(e) => format!("Build error: {e}"),
+                Ok(c) => {
+                    surface_failure_summary(&logs);
+                    format!("Build failed (exit {c})")
+                }
+                Err(e) => {
+                    surface_failure_summary(&logs);
+                    format!("Build error: {e}")
+                }
             };
+            *info_arc.lock().unwrap() = collect_git_info(&root);
             pid_arc.store(0, Ordering::SeqCst);
             running.store(false, Ordering::SeqCst);
         });
@@ -889,14 +1019,194 @@ fn spawn_and_stream(
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     pid_arc.store(child.id(), Ordering::SeqCst);
-    if let Some(out) = child.stdout.take() {
-        pipe_reader(out, logs.clone(), "", 1500);
-    }
-    if let Some(err) = child.stderr.take() {
-        pipe_reader(err, logs.clone(), "", 1500);
-    }
+    let out_handle = child.stdout.take().map(|out| pipe_reader(out, logs.clone(), "", 1500));
+    let err_handle = child.stderr.take().map(|err| pipe_reader(err, logs.clone(), "", 1500));
     let st = child.wait().map_err(|e| e.to_string())?;
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = err_handle {
+        let _ = h.join();
+    }
     Ok(st.code().unwrap_or(-1))
+}
+
+pub fn to_cmake_path(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+/// Returns CUDA runtime library directories (`bin\x64` on CUDA 13 Windows + `bin`) needed by dynamically linked local builds.
+pub fn cuda_runtime_lib_dirs(cuda_root: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let bin_x64 = cuda_root.join("bin").join("x64");
+    if bin_x64.is_dir() {
+        dirs.push(bin_x64.display().to_string());
+    }
+    let bin = cuda_root.join("bin");
+    if bin.is_dir() {
+        dirs.push(bin.display().to_string());
+    }
+    dirs
+}
+
+pub fn parse_compute_caps(output: &str) -> Vec<u32> {
+    let mut archs: Vec<u32> = output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.split(',').next()?.trim();
+            let val: f64 = trimmed.parse().ok()?;
+            let sm = (val * 10.0).round() as u32;
+            (sm >= 75).then_some(sm)
+        })
+        .collect();
+    archs.sort_unstable();
+    archs.dedup();
+    archs
+}
+
+pub fn detect_cuda_archs() -> Vec<u32> {
+    if let Some(out) = run_cmd_capture(Path::new("."), "nvidia-smi", &["--query-gpu=compute_cap", "--format=csv,noheader"]) {
+        let parsed = parse_compute_caps(&out);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    vec![86, 89, 120]
+}
+
+pub fn should_reset_cmake_cache(cache_txt: &str, require_cuda_enabled: bool) -> bool {
+    if require_cuda_enabled
+        && (cache_txt.contains("STRATA_ENABLE_CUDA:BOOL=OFF") || cache_txt.contains("STRATA_BUILD_TESTS:BOOL=ON"))
+    {
+        return true;
+    }
+    for line in cache_txt.lines() {
+        if (line.starts_with("CUDAToolkit_ROOT:") || line.starts_with("CMAKE_CUDA_COMPILER:")) && line.contains('\\') {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean_stale_cmake_cache(build_dir: &Path, require_cuda_enabled: bool, logs: &Arc<Mutex<VecDeque<String>>>) {
+    let cache_path = build_dir.join("CMakeCache.txt");
+    if let Ok(txt) = std::fs::read_to_string(&cache_path) {
+        if should_reset_cmake_cache(&txt, require_cuda_enabled) {
+            push_log(
+                logs,
+                format!("Resetting stale CMake cache in {} for clean CUDA configure...", build_dir.display()),
+                1500,
+            );
+            let _ = std::fs::remove_file(&cache_path);
+            let _ = std::fs::remove_dir_all(build_dir.join("CMakeFiles"));
+        }
+    }
+}
+
+fn recommended_build_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(6)
+}
+
+fn extract_project_version(engine_cmake: &Path) -> String {
+    if let Ok(txt) = std::fs::read_to_string(engine_cmake) {
+        for line in txt.lines() {
+            if let Some(idx) = line.find("project(strata VERSION ") {
+                let rest = &line[idx + "project(strata VERSION ".len()..];
+                let ver: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                if !ver.is_empty() {
+                    return ver;
+                }
+            }
+        }
+    }
+    "0.1.78".to_string()
+}
+
+fn write_local_build_stamp(build_dir: &Path, version: &str, archs: &[u32], cuda_root: &Path) {
+    let cuda_ver = cuda_root
+        .file_name()
+        .map(|s| s.to_string_lossy().trim_start_matches('v').to_string())
+        .unwrap_or_else(|| "13".to_string());
+    let stamp = serde_json::json!({
+        "source": "local",
+        "backend": "cuda",
+        "version": version,
+        "archs": archs,
+        "cuda": cuda_ver,
+        "cuda_dirs": cuda_runtime_lib_dirs(cuda_root),
+    });
+    if let Ok(pretty) = serde_json::to_string_pretty(&stamp) {
+        let _ = std::fs::write(build_dir.join("BUILD.json"), pretty + "\n");
+    }
+}
+
+fn surface_failure_summary(logs: &Arc<Mutex<VecDeque<String>>>) {
+    let matched: Vec<String> = {
+        let g = logs.lock().unwrap();
+        g.iter()
+            .filter(|l| {
+                l.contains("FAILED:")
+                    || l.contains("error C")
+                    || l.contains("fatal error")
+                    || l.contains("nvcc fatal")
+                    || l.contains("CMake Error")
+                    || l.contains("LNK11")
+                    || l.contains("LNK20")
+            })
+            .take(12)
+            .cloned()
+            .collect()
+    };
+    if !matched.is_empty() {
+        push_log(logs, "=== Root compiler / CMake error summary ===".into(), 1500);
+        for m in matched {
+            push_log(logs, format!("ERROR: {m}"), 1500);
+        }
+    }
+}
+
+fn collect_git_info(root: &Path) -> GitInfo {
+    let mut gi = GitInfo::default();
+    gi.is_repo = root.join(".git").exists();
+    gi.has_engine_cmake = root.join("engine").join("CMakeLists.txt").exists();
+    gi.has_q4lite_cmake = root.join("engine").join("src").join("q4lite").join("CMakeLists.txt").exists();
+    if gi.is_repo {
+        gi.remote_url = run_cmd_capture(root, "git", &["remote", "get-url", "origin"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        gi.branch = run_cmd_capture(root, "git", &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        gi.commit = run_cmd_capture(root, "git", &["rev-parse", "--short", "HEAD"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        gi.subject = run_cmd_capture(root, "git", &["log", "-1", "--pretty=%s"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if let Some(cnt) = run_cmd_capture(root, "git", &["rev-list", "--count", "HEAD..@{u}"]) {
+            gi.behind = cnt.trim().parse::<usize>().ok();
+        }
+    }
+    gi.cuda13_path = detect_cuda13_root().map(|p| p.display().to_string());
+    gi.vs2022_vcvars = detect_vcvars64().map(|p| p.display().to_string());
+    gi.ninja_path = detect_ninja().map(|p| p.display().to_string());
+    gi.cuda_archs = detect_cuda_archs();
+
+    let q4_exe = root.join("engine").join("build-q4lite").join("strata-q4-lite.exe");
+    if q4_exe.is_file() {
+        gi.built_q4lite_exe = Some(q4_exe.display().to_string());
+    }
+    let main_exe = root.join("engine").join("build").join("strata.exe");
+    if main_exe.is_file() {
+        gi.built_strata_exe = Some(main_exe.display().to_string());
+    }
+    gi
 }
 
 pub fn detect_cuda13_root() -> Option<PathBuf> {
@@ -952,5 +1262,21 @@ mod tests {
         assert!(is_descendant_of(2000, 1000, &parents));
         assert!(!is_descendant_of(9999, 1000, &parents));
         assert!(!is_descendant_of(2000, 0, &parents));
+    }
+
+    #[test]
+    fn cmake_cache_and_compute_cap_helpers() {
+        assert_eq!(parse_compute_caps("12.0\n8.6\n12.0\n6.1\n"), vec![86, 120]);
+        assert!(should_reset_cmake_cache("STRATA_ENABLE_CUDA:BOOL=OFF\n", true));
+        assert!(should_reset_cmake_cache("STRATA_ENABLE_CUDA:BOOL=ON\nSTRATA_BUILD_TESTS:BOOL=ON\n", true));
+        assert!(should_reset_cmake_cache(
+            "STRATA_ENABLE_CUDA:BOOL=ON\nSTRATA_BUILD_TESTS:BOOL=OFF\nCUDAToolkit_ROOT:PATH=C:\\Program Files\\CUDA\n",
+            true
+        ));
+        assert!(!should_reset_cmake_cache(
+            "STRATA_ENABLE_CUDA:BOOL=ON\nSTRATA_BUILD_TESTS:BOOL=OFF\nCUDAToolkit_ROOT:PATH=C:/Program Files/CUDA\n",
+            true
+        ));
+        assert_eq!(to_cmake_path(Path::new(r"F:\Strata\engine")), "F:/Strata/engine");
     }
 }

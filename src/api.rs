@@ -120,24 +120,6 @@ pub struct HistorySeries {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct RecentRequest {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub prompt_tokens: Option<u64>,
-    #[serde(default)]
-    pub reused: Option<u64>,
-    #[serde(default)]
-    pub output_tokens: Option<u64>,
-    #[serde(default)]
-    pub decode_tok_s: Option<f64>,
-    #[serde(default)]
-    pub hit_rate: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
 pub struct TotalsMetrics {
     #[serde(default)]
     pub requests: u64,
@@ -163,8 +145,6 @@ pub struct MetricsSnapshot {
     pub history: HistorySeries,
     #[serde(default)]
     pub engine: EngineMetrics,
-    #[serde(default)]
-    pub requests: Vec<RecentRequest>,
     #[serde(default)]
     pub totals: Option<TotalsMetrics>,
 }
@@ -228,6 +208,15 @@ pub struct ChatState {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LiveModelInfo {
+    pub id: String,
+    pub max_ctx: Option<u64>,
+    pub max_output: Option<u64>,
+    pub vision: bool,
+    pub loaded: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TelemetryState {
     pub online: bool,
@@ -236,6 +225,7 @@ pub struct TelemetryState {
     pub metrics: Option<MetricsSnapshot>,
     pub slots: Vec<SlotInfo>,
     pub expert_heat: Option<ExpertHeatResp>,
+    pub live_models: Vec<LiveModelInfo>,
     pub decode_hist_local: VecDeque<Option<f32>>,
     pub prefill_hist_local: VecDeque<Option<f32>>,
     pub action_message: Option<String>,
@@ -253,6 +243,7 @@ impl Default for TelemetryState {
             metrics: None,
             slots: Vec::new(),
             expert_heat: None,
+            live_models: Vec::new(),
             decode_hist_local: VecDeque::with_capacity(64),
             prefill_hist_local: VecDeque::with_capacity(64),
             action_message: None,
@@ -349,6 +340,17 @@ pub fn spawn_poller(
                         None
                     };
 
+                    let live_models = if tick == 1 || tick % 6 == 0 {
+                        client
+                            .get(format!("{url}/v1/models"))
+                            .send()
+                            .ok()
+                            .and_then(|r| if r.status().is_success() { r.json::<serde_json::Value>().ok() } else { None })
+                            .map(|v| parse_live_models(&v))
+                    } else {
+                        None
+                    };
+
                     let mut st = state.lock().unwrap();
                     st.online = true;
                     st.foreign_service = None;
@@ -367,6 +369,9 @@ pub fn spawn_poller(
                     st.slots = slots;
                     if expert_heat.is_some() {
                         st.expert_heat = expert_heat;
+                    }
+                    if let Some(lm) = live_models {
+                        st.live_models = lm;
                     }
                 }
                 _ => {
@@ -393,12 +398,53 @@ pub fn spawn_poller(
                         st.status = None;
                         st.metrics = None;
                         st.slots.clear();
+                        st.live_models.clear();
                     }
                 }
             }
             thread::sleep(Duration::from_millis(1000));
         }
     });
+}
+
+fn parse_live_models(v: &serde_json::Value) -> Vec<LiveModelInfo> {
+    let Some(arr) = v.get("data").and_then(|d| d.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let max_ctx = item
+                .pointer("/meta/n_ctx")
+                .or_else(|| item.pointer("/limit/context"))
+                .or_else(|| item.get("max_model_len"))
+                .and_then(|n| n.as_u64());
+            let max_output = item
+                .pointer("/limit/output")
+                .or_else(|| item.pointer("/meta/llamaswap/max_output_tokens"))
+                .and_then(|n| n.as_u64());
+            let vision = item
+                .pointer("/architecture/input_modalities")
+                .and_then(|a| a.as_array())
+                .map(|mods| mods.iter().any(|m| m.as_str() == Some("image")))
+                .unwrap_or(false);
+            let loaded = item
+                .pointer("/status/value")
+                .and_then(|s| s.as_str())
+                .map(|s| s.eq_ignore_ascii_case("loaded"))
+                .unwrap_or(false);
+            Some(LiveModelInfo {
+                id,
+                max_ctx,
+                max_output,
+                vision,
+                loaded,
+            })
+        })
+        .collect()
 }
 
 pub fn post_control_async(

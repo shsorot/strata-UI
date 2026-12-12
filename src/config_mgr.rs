@@ -1,3 +1,4 @@
+use crate::process::{cuda_runtime_lib_dirs, detect_cuda13_root, BuildTarget};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -32,6 +33,8 @@ pub struct UiPrefs {
     pub git_repo_url: String,
     #[serde(default = "default_branch")]
     pub git_branch: String,
+    #[serde(default)]
+    pub build_target: BuildTarget,
 }
 
 impl Default for UiPrefs {
@@ -53,6 +56,7 @@ impl Default for UiPrefs {
             hf_token: String::new(),
             git_repo_url: default_repo(),
             git_branch: default_branch(),
+            build_target: BuildTarget::default(),
         }
     }
 }
@@ -156,6 +160,9 @@ pub fn list_profiles(root: &Path) -> Vec<ProfileEntry> {
 /// Visual structured view of a Strata profile JSON for quick tuning without hand-editing args arrays.
 #[derive(Debug, Clone)]
 pub struct ProfileFlags {
+    pub exe: String,
+    pub arch: String,
+    pub lib_dirs: Vec<String>,
     pub model_name: String,
     pub port: u16,
     pub parallel: u64,
@@ -173,11 +180,21 @@ pub struct ProfileFlags {
     pub mtp_path: String,
     pub vision_path: String,
     pub tokenizer_path: String,
+    pub cvec_path: String,
+    pub cvec_scale: f32,
+    pub cvec_use_layer_range: bool,
+    pub cvec_layer_start: u32,
+    pub cvec_layer_end: u32,
+    pub cvec_mode: String,
+    pub cvec_dir: String,
 }
 
 impl Default for ProfileFlags {
     fn default() -> Self {
         Self {
+            exe: "component:strata-q4-lite/strata-q4-lite".into(),
+            arch: "qwen4exp_q4_lite".into(),
+            lib_dirs: Vec::new(),
             model_name: String::new(),
             port: 8081,
             parallel: 2,
@@ -195,12 +212,71 @@ impl Default for ProfileFlags {
             mtp_path: String::new(),
             vision_path: String::new(),
             tokenizer_path: String::new(),
+            cvec_path: String::new(),
+            cvec_scale: 1.0,
+            cvec_use_layer_range: false,
+            cvec_layer_start: 1,
+            cvec_layer_end: 40,
+            cvec_mode: "add".into(),
+            cvec_dir: "per-layer".into(),
+        }
+    }
+}
+
+impl ProfileFlags {
+    pub fn uses_component_exe(&self) -> bool {
+        self.exe.trim().starts_with("component:")
+    }
+
+    pub fn is_q4lite_strata(&self) -> bool {
+        let m = self.model_path.to_ascii_lowercase();
+        let e = self.exe.to_ascii_lowercase();
+        if m.ends_with(".strata") {
+            return true;
+        }
+        if m.ends_with(".gguf") {
+            return false;
+        }
+        self.arch == "qwen4exp_q4_lite" || e.contains("strata-q4-lite")
+    }
+
+    pub fn expected_local_exe(&self, root: &Path) -> PathBuf {
+        if self.is_q4lite_strata() {
+            root.join("engine").join("build-q4lite").join("strata-q4-lite.exe")
+        } else {
+            root.join("engine").join("build").join("strata.exe")
+        }
+    }
+
+    pub fn default_component_exe(&self) -> &'static str {
+        if self.is_q4lite_strata() {
+            "component:strata-q4-lite/strata-q4-lite"
+        } else if self.arch == "qwen4exp_q4_lite" {
+            "component:strata-q4-lite"
+        } else {
+            "component:strata-engine"
+        }
+    }
+
+    pub fn set_engine_source(&mut self, root: &Path, use_local: bool) {
+        if use_local {
+            self.exe = self.expected_local_exe(root).display().to_string();
+            self.lib_dirs = detect_cuda13_root()
+                .map(|c| cuda_runtime_lib_dirs(&c))
+                .unwrap_or_default();
+        } else {
+            self.exe = self.default_component_exe().to_string();
+            self.lib_dirs.clear();
         }
     }
 }
 
 fn get_arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
+}
+
+fn get_arg2<'a>(args: &'a [String], flag: &str) -> Option<(&'a str, &'a str)> {
+    args.windows(3).find(|w| w[0] == flag).map(|w| (w[1].as_str(), w[2].as_str()))
 }
 
 fn set_or_remove_arg(args: &mut Vec<String>, flag: &str, value: Option<String>) {
@@ -223,6 +299,32 @@ fn set_or_remove_arg(args: &mut Vec<String>, flag: &str, value: Option<String>) 
     }
 }
 
+fn set_or_remove_arg2(args: &mut Vec<String>, flag: &str, values: Option<(String, String)>) {
+    if let Some(pos) = args.iter().position(|a| a == flag) {
+        args.remove(pos);
+        for _ in 0..2 {
+            if pos < args.len() && !args[pos].starts_with("--") {
+                args.remove(pos);
+            }
+        }
+    }
+    if let Some((a, b)) = values {
+        args.push(flag.to_string());
+        args.push(a);
+        args.push(b);
+    }
+}
+
+fn format_cvec_scale(scale: f32) -> String {
+    let s = format!("{scale:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".into()
+    } else {
+        trimmed.into()
+    }
+}
+
 pub fn parse_profile_flags(raw: &str) -> Result<ProfileFlags, String> {
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid profile JSON: {e}"))?;
     let args: Vec<String> = v
@@ -232,6 +334,17 @@ pub fn parse_profile_flags(raw: &str) -> Result<ProfileFlags, String> {
         .unwrap_or_default();
 
     let mut f = ProfileFlags::default();
+    f.exe = v
+        .get("exe")
+        .and_then(|x| x.as_str())
+        .unwrap_or("component:strata-q4-lite/strata-q4-lite")
+        .to_string();
+    f.arch = v.get("arch").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    f.lib_dirs = v
+        .get("lib_dirs")
+        .and_then(|a| a.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
     f.model_name = v.get("model_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     f.port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(8081) as u16;
     f.parallel = v.get("parallel").and_then(|x| x.as_u64()).unwrap_or(1);
@@ -255,6 +368,36 @@ pub fn parse_profile_flags(raw: &str) -> Result<ProfileFlags, String> {
     f.vision_path = get_arg(&args, "--vision").unwrap_or("").to_string();
     f.vision_device = get_arg(&args, "--vision-device").unwrap_or("auto").to_string();
     f.vision_reserve_mib = get_arg(&args, "--vision-reserve-mib").and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    if let Some(scaled) = get_arg(&args, "--control-vector-scaled") {
+        if scaled.contains(',') {
+            f.cvec_path = scaled.to_string();
+            f.cvec_scale = 1.0;
+        } else if let Some(colon) = scaled.rfind(':') {
+            if let Ok(sc) = scaled[colon + 1..].parse::<f32>() {
+                f.cvec_path = scaled[..colon].to_string();
+                f.cvec_scale = sc;
+            } else {
+                f.cvec_path = scaled.to_string();
+                f.cvec_scale = 1.0;
+            }
+        } else {
+            f.cvec_path = scaled.to_string();
+            f.cvec_scale = 1.0;
+        }
+    } else if let Some(cv) = get_arg(&args, "--control-vector") {
+        f.cvec_path = cv.to_string();
+        f.cvec_scale = 1.0;
+    }
+    if let Some((a, b)) = get_arg2(&args, "--control-vector-layer-range") {
+        if let (Ok(la), Ok(lb)) = (a.parse::<u32>(), b.parse::<u32>()) {
+            f.cvec_use_layer_range = true;
+            f.cvec_layer_start = la;
+            f.cvec_layer_end = lb;
+        }
+    }
+    f.cvec_mode = get_arg(&args, "--cvec-mode").unwrap_or("add").to_string();
+    f.cvec_dir = get_arg(&args, "--cvec-dir").unwrap_or("per-layer").to_string();
     Ok(f)
 }
 
@@ -288,7 +431,56 @@ pub fn apply_profile_flags(raw: &str, f: &ProfileFlags) -> Result<String, String
         set_or_remove_arg(&mut args, "--vision", None);
     }
 
+    let cvec_trim = f.cvec_path.trim();
+    if !cvec_trim.is_empty() {
+        if cvec_trim.contains(',') {
+            set_or_remove_arg(&mut args, "--control-vector", None);
+            set_or_remove_arg(&mut args, "--control-vector-scaled", Some(cvec_trim.to_string()));
+        } else if (f.cvec_scale - 1.0).abs() > 1e-4 {
+            let scaled = format!("{cvec_trim}:{}", format_cvec_scale(f.cvec_scale));
+            set_or_remove_arg(&mut args, "--control-vector", None);
+            set_or_remove_arg(&mut args, "--control-vector-scaled", Some(scaled));
+        } else {
+            set_or_remove_arg(&mut args, "--control-vector-scaled", None);
+            set_or_remove_arg(&mut args, "--control-vector", Some(cvec_trim.to_string()));
+        }
+        if f.cvec_use_layer_range {
+            set_or_remove_arg2(
+                &mut args,
+                "--control-vector-layer-range",
+                Some((f.cvec_layer_start.to_string(), f.cvec_layer_end.to_string())),
+            );
+        } else {
+            set_or_remove_arg2(&mut args, "--control-vector-layer-range", None);
+        }
+        let mode = f.cvec_mode.trim();
+        set_or_remove_arg(
+            &mut args,
+            "--cvec-mode",
+            if mode.is_empty() || mode == "add" { None } else { Some(mode.to_string()) },
+        );
+        let dir = f.cvec_dir.trim();
+        set_or_remove_arg(
+            &mut args,
+            "--cvec-dir",
+            if dir.is_empty() || dir == "per-layer" { None } else { Some(dir.to_string()) },
+        );
+    } else {
+        set_or_remove_arg(&mut args, "--control-vector", None);
+        set_or_remove_arg(&mut args, "--control-vector-scaled", None);
+        set_or_remove_arg2(&mut args, "--control-vector-layer-range", None);
+        set_or_remove_arg(&mut args, "--cvec-mode", None);
+        set_or_remove_arg(&mut args, "--cvec-dir", None);
+    }
+
     let args_val = Value::Array(args.iter().cloned().map(Value::String).collect());
+    if !f.exe.trim().is_empty() {
+        obj.insert("exe".into(), json!(f.exe.trim()));
+    }
+    obj.insert(
+        "lib_dirs".into(),
+        Value::Array(f.lib_dirs.iter().cloned().map(Value::String).collect()),
+    );
     obj.insert("args".into(), args_val.clone());
     obj.insert("args_written".into(), args_val);
     obj.insert("model_name".into(), json!(f.model_name.trim()));
@@ -441,10 +633,7 @@ pub fn list_backups(root: &Path) -> Vec<BackupEntry> {
     out
 }
 
-pub fn create_backup(root: &Path, label: &str, include_companions: bool) -> Result<PathBuf, String> {
-    let dir = root.join("backups");
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create backups dir: {e}"))?;
-
+fn build_profile_backup_json(root: &Path, label: &str) -> Result<String, String> {
     let profiles = list_profiles(root);
     let mut prof_map = Map::new();
     for p in profiles {
@@ -452,6 +641,21 @@ pub fn create_backup(root: &Path, label: &str, include_companions: bool) -> Resu
             prof_map.insert(p.filename, Value::String(txt));
         }
     }
+
+    let mut bundle = Map::new();
+    bundle.insert("backup_format".into(), json!("strata-ui-bundle-v1"));
+    bundle.insert("created_at".into(), json!(Local::now().to_rfc3339()));
+    bundle.insert("label".into(), json!(label.trim()));
+    bundle.insert("profiles".into(), Value::Object(prof_map));
+
+    serde_json::to_string_pretty(&Value::Object(bundle))
+        .map(|s| s + "\n")
+        .map_err(|e| e.to_string())
+}
+
+pub fn create_backup(root: &Path, label: &str) -> Result<PathBuf, String> {
+    let dir = root.join("backups");
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create backups dir: {e}"))?;
 
     let slug: String = label
         .trim()
@@ -465,32 +669,20 @@ pub fn create_backup(root: &Path, label: &str, include_companions: bool) -> Resu
         format!("strata-backup-{ts}-{slug}.json")
     };
     let dest = dir.join(fname);
-
-    let mut bundle = Map::new();
-    bundle.insert("backup_format".into(), json!("strata-ui-bundle-v1"));
-    bundle.insert("created_at".into(), json!(Local::now().to_rfc3339()));
-    bundle.insert("label".into(), json!(label.trim()));
-    bundle.insert("profiles".into(), Value::Object(prof_map));
-
-    if include_companions {
-        let mut comp = Map::new();
-        for (k, path) in companion_config_paths() {
-            if let Ok(txt) = fs::read_to_string(&path) {
-                comp.insert(k.into(), json!({ "path": path.display().to_string(), "content": txt }));
-            }
-        }
-        bundle.insert("companions".into(), Value::Object(comp));
-    }
-
-    let pretty = serde_json::to_string_pretty(&Value::Object(bundle)).map_err(|e| e.to_string())? + "\n";
+    let pretty = build_profile_backup_json(root, label)?;
     fs::write(&dest, pretty).map_err(|e| e.to_string())?;
     Ok(dest)
 }
 
-pub fn restore_backup(root: &Path, backup_path: &Path, restore_companions: bool) -> Result<String, String> {
+pub fn export_backup_to(root: &Path, dest: &Path, label: &str) -> Result<(), String> {
+    let pretty = build_profile_backup_json(root, label)?;
+    fs::write(dest, pretty).map_err(|e| format!("Cannot write {}: {e}", dest.display()))
+}
+
+pub fn restore_backup(root: &Path, backup_path: &Path) -> Result<String, String> {
     let txt = fs::read_to_string(backup_path).map_err(|e| format!("Read backup failed: {e}"))?;
     let val: Value = serde_json::from_str(&txt).map_err(|e| format!("Invalid backup JSON: {e}"))?;
-    let _ = create_backup(root, "pre-restore", false);
+    let _ = create_backup(root, "pre-restore");
 
     let terminal_dir = root.join("terminal");
     fs::create_dir_all(&terminal_dir).map_err(|e| e.to_string())?;
@@ -506,29 +698,7 @@ pub fn restore_backup(root: &Path, backup_path: &Path, restore_companions: bool)
                 }
             }
         }
-        let mut comp_n = 0usize;
-        if restore_companions {
-            if let Some(comp) = val.get("companions").and_then(|x| x.as_object()) {
-                for (_k, entry) in comp {
-                    if let (Some(p), Some(content)) = (
-                        entry.get("path").and_then(|x| x.as_str()),
-                        entry.get("content").and_then(|x| x.as_str()),
-                    ) {
-                        let path = Path::new(p);
-                        if let Some(parent) = path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        if fs::write(path, content).is_ok() {
-                            comp_n += 1;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(format!(
-            "Restored {count} Strata profile(s){}",
-            if comp_n > 0 { format!(" + {comp_n} companion config(s)") } else { String::new() }
-        ))
+        Ok(format!("Restored {count} Strata profile(s)."))
     } else if val.get("args").is_some() && val.get("model_name").is_some() {
         // Single raw Strata profile JSON file
         let model_name = val.get("model_name").and_then(|x| x.as_str()).unwrap_or("imported");
@@ -539,20 +709,6 @@ pub fn restore_backup(root: &Path, backup_path: &Path, restore_companions: bool)
     } else {
         Err("File is neither a strata-ui-bundle-v1 backup nor a valid Strata profile JSON.".into())
     }
-}
-
-fn companion_config_paths() -> Vec<(&'static str, PathBuf)> {
-    let mut out = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        out.push(("hermes_config", PathBuf::from(&local).join("hermes").join("config.yaml")));
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        out.push(("zed_settings", PathBuf::from(&appdata).join("Zed").join("settings.json")));
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        out.push(("opencode_config", PathBuf::from(&profile).join(".config").join("opencode").join("opencode.jsonc")));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -594,12 +750,71 @@ mod tests {
         assert_eq!(reparsed.parallel, 4);
         assert_eq!(reparsed.chunk, 512);
 
-        let bak = create_backup(&root, "tuned", false).expect("backup");
+        let bak = create_backup(&root, "tuned").expect("backup");
         fs::write(&p, updated).unwrap();
-        restore_backup(&root, &bak, false).expect("restore");
+        restore_backup(&root, &bak).expect("restore");
         let after = parse_profile_flags(&fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(after.max_ctx, 262_144);
+        assert!(after.uses_component_exe());
+        assert!(after.is_q4lite_strata());
+
+        let mut local_flags = after.clone();
+        local_flags.set_engine_source(&root, true);
+        assert!(!local_flags.uses_component_exe());
+        assert!(local_flags.exe.ends_with("strata-q4-lite.exe"));
+        let local_json = apply_profile_flags(&fs::read_to_string(&p).unwrap(), &local_flags).unwrap();
+        let reparsed_local = parse_profile_flags(&local_json).unwrap();
+        assert_eq!(reparsed_local.exe, local_flags.exe);
+
+        local_flags.set_engine_source(&root, false);
+        assert_eq!(local_flags.exe, "component:strata-q4-lite/strata-q4-lite");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn control_vector_flags_roundtrip_and_clear() {
+        let base = r#"{
+            "exe": "F:\\Strata\\engine\\build\\strata.exe",
+            "model_name": "flash-next",
+            "port": 8081,
+            "args": ["--model", "F:\\Models\\flash.gguf", "--max-ctx", "131072", "--kv", "int8", "--chunk", "1024"],
+            "args_written": []
+        }"#;
+        let mut f = parse_profile_flags(base).unwrap();
+        assert!(!f.is_q4lite_strata());
+        assert!(f.cvec_path.is_empty());
+
+        f.cvec_path = r"F:\Vectors\style.gguf".into();
+        f.cvec_scale = 0.75;
+        f.cvec_use_layer_range = true;
+        f.cvec_layer_start = 8;
+        f.cvec_layer_end = 36;
+        f.cvec_mode = "project".into();
+        f.cvec_dir = "single:14".into();
+
+        let saved = apply_profile_flags(base, &f).unwrap();
+        assert!(saved.contains("--control-vector-scaled"));
+        assert!(saved.contains("style.gguf:0.75"));
+        assert!(saved.contains("--control-vector-layer-range"));
+        assert!(saved.contains("--cvec-mode"));
+        assert!(saved.contains("--cvec-dir"));
+
+        let parsed = parse_profile_flags(&saved).unwrap();
+        assert_eq!(parsed.cvec_path, r"F:\Vectors\style.gguf");
+        assert!((parsed.cvec_scale - 0.75).abs() < 1e-4);
+        assert!(parsed.cvec_use_layer_range);
+        assert_eq!(parsed.cvec_layer_start, 8);
+        assert_eq!(parsed.cvec_layer_end, 36);
+        assert_eq!(parsed.cvec_mode, "project");
+        assert_eq!(parsed.cvec_dir, "single:14");
+
+        // Clearing path removes all 5 control vector flags cleanly
+        let mut cleared = parsed;
+        cleared.cvec_path.clear();
+        let clean = apply_profile_flags(&saved, &cleared).unwrap();
+        assert!(!clean.contains("--control-vector"));
+        assert!(!clean.contains("--cvec-mode"));
+        assert!(!clean.contains("--cvec-dir"));
     }
 }
