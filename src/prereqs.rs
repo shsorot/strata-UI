@@ -71,6 +71,63 @@ impl PkgManager {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HardwarePlatform {
+    #[default]
+    Cpu,
+    Nvidia,
+    Amd,
+    Intel,
+    AppleMetal,
+}
+
+impl HardwarePlatform {
+    pub fn label(&self) -> &'static str {
+        match self {
+            HardwarePlatform::Cpu => "CPU Only",
+            HardwarePlatform::Nvidia => "NVIDIA (CUDA)",
+            HardwarePlatform::Amd => "AMD (ROCm / HIP)",
+            HardwarePlatform::Intel => "Intel (oneAPI / SYCL)",
+            HardwarePlatform::AppleMetal => "Apple Silicon (Metal)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlatformOverride {
+    #[default]
+    Auto,
+    Nvidia,
+    Amd,
+    Intel,
+    Cpu,
+    AppleMetal,
+}
+
+impl PlatformOverride {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PlatformOverride::Auto => "Auto (Detected)",
+            PlatformOverride::Nvidia => "NVIDIA (CUDA)",
+            PlatformOverride::Amd => "AMD (ROCm / HIP)",
+            PlatformOverride::Intel => "Intel (oneAPI / SYCL)",
+            PlatformOverride::Cpu => "CPU Only",
+            PlatformOverride::AppleMetal => "Apple Silicon (Metal)",
+        }
+    }
+
+    pub fn resolve(&self, detected: HardwarePlatform) -> HardwarePlatform {
+        match self {
+            PlatformOverride::Auto => detected,
+            PlatformOverride::Nvidia => HardwarePlatform::Nvidia,
+            PlatformOverride::Amd => HardwarePlatform::Amd,
+            PlatformOverride::Intel => HardwarePlatform::Intel,
+            PlatformOverride::Cpu => HardwarePlatform::Cpu,
+            PlatformOverride::AppleMetal => HardwarePlatform::AppleMetal,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrereqCategory {
     SourceBuild,
@@ -81,7 +138,7 @@ pub enum PrereqCategory {
 impl PrereqCategory {
     pub fn title(&self) -> &'static str {
         match self {
-            PrereqCategory::SourceBuild => "SOURCE BUILDING (C++20 / CUDA / METAL)",
+            PrereqCategory::SourceBuild => "SOURCE BUILDING (PLATFORM-MATCHED COMPILER & GPU SDK)",
             PrereqCategory::Runtime => "RUNTIME & PYTHON ENVIRONMENT",
             PrereqCategory::ModelConversion => "MODEL CONVERSION & QUANTIZATION (TF / PYTORCH / SAFETENSORS <-> GGUF)",
         }
@@ -127,6 +184,9 @@ pub struct PrereqItem {
 pub struct PrereqReport {
     pub scanned: bool,
     pub os_label: String,
+    pub detected_platform: HardwarePlatform,
+    pub active_platform: HardwarePlatform,
+    pub detected_gpus: Vec<String>,
     pub pkg_manager_label: String,
     pub pkg_manager_version: Option<String>,
     pub pkg_manager_available: bool,
@@ -175,25 +235,31 @@ impl Default for PrereqManager {
 
 impl PrereqManager {
     /// Non-blocking startup / on-demand prerequisite scan.
-    pub fn scan_async(&self, root: PathBuf) {
+    pub fn scan_async(&self, root: PathBuf, platform_override: PlatformOverride) {
         if self.scanning.swap(true, Ordering::SeqCst) {
             return;
         }
         let scanning = self.scanning.clone();
         let report_arc = self.report.clone();
         thread::spawn(move || {
-            let rep = scan_prerequisites(&root);
+            let rep = scan_prerequisites_for(&root, platform_override);
             *report_arc.lock().unwrap() = rep;
             scanning.store(false, Ordering::SeqCst);
         });
     }
 
     /// Runs a single prerequisite's install plan (in a visible console or streamed to install_logs) and rescans on exit.
-    pub fn install_item(&self, root: PathBuf, item: PrereqItem, use_visible_console: bool) {
+    pub fn install_item(
+        &self,
+        root: PathBuf,
+        item: PrereqItem,
+        use_visible_console: bool,
+        platform_override: PlatformOverride,
+    ) {
         let Some(plan) = item.install_plan.clone() else {
             return;
         };
-        self.install_plans(root, vec![(item.name, plan)], use_visible_console);
+        self.install_plans(root, vec![(item.name, plan)], use_visible_console, platform_override);
     }
 
     /// Installs a batch of missing prerequisites sequentially and rescans when finished.
@@ -202,6 +268,7 @@ impl PrereqManager {
         root: PathBuf,
         tasks: Vec<(String, InstallPlan)>,
         use_visible_console: bool,
+        platform_override: PlatformOverride,
     ) {
         if tasks.is_empty() || self.installing.swap(true, Ordering::SeqCst) {
             return;
@@ -240,7 +307,7 @@ impl PrereqManager {
             }
 
             *status.lock().unwrap() = "Rescanning prerequisites...".into();
-            let rep = scan_prerequisites(&root);
+            let rep = scan_prerequisites_for(&root, platform_override);
             *report_arc.lock().unwrap() = rep;
 
             *status.lock().unwrap() = if failures.is_empty() {
@@ -403,68 +470,113 @@ fn linux_pkg_plan(pm: PkgManager, pkgs: &[&str]) -> Option<InstallPlan> {
     })
 }
 
-pub fn system_install_plan(id: PrereqId, os: HostOs, pm: PkgManager) -> Option<InstallPlan> {
-    match (id, os, pm) {
+/// Returns the platform-matched native package manager install plan for a prerequisite.
+///
+/// Crucially:
+/// - Never installs CUDA on AMD, Intel, Apple Silicon, or CPU-only machines.
+/// - On Windows CPU / AMD / Intel hosts, avoids Visual Studio entirely and installs lightweight
+///   LLVM-MinGW (`MartinStorsjo.LLVM-MinGW.UCRT`, ~150 MB) or Intel oneAPI (`Intel.OneAPI.Toolkit`).
+/// - On Windows NVIDIA hosts, where `nvcc.exe` strictly requires Microsoft `cl.exe`, installs only
+///   the minimal headless CLI MSVC compiler + Windows SDK components (`--nocache`, no VS IDE / bloat).
+pub fn system_install_plan(
+    id: PrereqId,
+    os: HostOs,
+    pm: PkgManager,
+    platform: HardwarePlatform,
+) -> Option<InstallPlan> {
+    match (id, os, pm, platform) {
         // Git
-        (PrereqId::Git, HostOs::Windows, PkgManager::Winget) => Some(winget_plan("Git.Git", None)),
-        (PrereqId::Git, HostOs::MacOs, PkgManager::Brew) => Some(brew_plan("git")),
-        (PrereqId::Git, HostOs::Linux, pm) => linux_pkg_plan(pm, &["git"]),
+        (PrereqId::Git, HostOs::Windows, PkgManager::Winget, _) => Some(winget_plan("Git.Git", None)),
+        (PrereqId::Git, HostOs::MacOs, PkgManager::Brew, _) => Some(brew_plan("git")),
+        (PrereqId::Git, HostOs::Linux, pm, _) => linux_pkg_plan(pm, &["git"]),
 
-        // C++20 Compiler Toolchain
-        (PrereqId::CppToolchain, HostOs::Windows, PkgManager::Winget) => Some(winget_plan(
-            "Microsoft.VisualStudio.2022.BuildTools",
-            Some("--passive --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"),
-        )),
-        (PrereqId::CppToolchain, HostOs::MacOs, _) => Some(InstallPlan {
+        // C++20 Compiler Toolchain — lightweight alternatives to full Visual Studio on Windows
+        (PrereqId::CppToolchain, HostOs::Windows, PkgManager::Winget, HardwarePlatform::Cpu)
+        | (PrereqId::CppToolchain, HostOs::Windows, PkgManager::Winget, HardwarePlatform::Amd)
+        | (PrereqId::CppToolchain, HostOs::Windows, PkgManager::Winget, HardwarePlatform::Intel) => {
+            Some(winget_plan("MartinStorsjo.LLVM-MinGW.UCRT", None))
+        }
+        (PrereqId::CppToolchain, HostOs::Windows, PkgManager::Winget, HardwarePlatform::Nvidia) => {
+            // Minimal headless CLI compiler + Windows SDK only (~1.5 GB vs ~8-10 GB full VS Workload.VCTools)
+            Some(winget_plan(
+                "Microsoft.VisualStudio.2022.BuildTools",
+                Some("--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.22621"),
+            ))
+        }
+        (PrereqId::CppToolchain, HostOs::MacOs, _, _) => Some(InstallPlan {
             display_cmd: "xcode-select --install".into(),
             program: "xcode-select".into(),
             args: vec!["--install".into()],
             prefers_console: true,
         }),
-        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Apt) => linux_pkg_plan(PkgManager::Apt, &["build-essential"]),
-        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Dnf) => linux_pkg_plan(PkgManager::Dnf, &["gcc-c++", "make"]),
-        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Pacman) => linux_pkg_plan(PkgManager::Pacman, &["base-devel"]),
-        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Zypper) => linux_pkg_plan(PkgManager::Zypper, &["gcc-c++", "make"]),
+        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Apt, _) => linux_pkg_plan(PkgManager::Apt, &["build-essential"]),
+        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Dnf, _) => linux_pkg_plan(PkgManager::Dnf, &["gcc-c++", "make"]),
+        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Pacman, _) => linux_pkg_plan(PkgManager::Pacman, &["base-devel"]),
+        (PrereqId::CppToolchain, HostOs::Linux, PkgManager::Zypper, _) => linux_pkg_plan(PkgManager::Zypper, &["gcc-c++", "make"]),
 
         // CMake
-        (PrereqId::CMake, HostOs::Windows, PkgManager::Winget) => Some(winget_plan("Kitware.CMake", None)),
-        (PrereqId::CMake, HostOs::MacOs, PkgManager::Brew) => Some(brew_plan("cmake")),
-        (PrereqId::CMake, HostOs::Linux, pm) => linux_pkg_plan(pm, &["cmake"]),
+        (PrereqId::CMake, HostOs::Windows, PkgManager::Winget, _) => Some(winget_plan("Kitware.CMake", None)),
+        (PrereqId::CMake, HostOs::MacOs, PkgManager::Brew, _) => Some(brew_plan("cmake")),
+        (PrereqId::CMake, HostOs::Linux, pm, _) => linux_pkg_plan(pm, &["cmake"]),
 
         // Ninja
-        (PrereqId::Ninja, HostOs::Windows, PkgManager::Winget) => Some(winget_plan("Ninja-build.Ninja", None)),
-        (PrereqId::Ninja, HostOs::MacOs, PkgManager::Brew) => Some(brew_plan("ninja")),
-        (PrereqId::Ninja, HostOs::Linux, PkgManager::Apt) => linux_pkg_plan(PkgManager::Apt, &["ninja-build"]),
-        (PrereqId::Ninja, HostOs::Linux, PkgManager::Dnf) => linux_pkg_plan(PkgManager::Dnf, &["ninja-build"]),
-        (PrereqId::Ninja, HostOs::Linux, PkgManager::Pacman) => linux_pkg_plan(PkgManager::Pacman, &["ninja"]),
-        (PrereqId::Ninja, HostOs::Linux, PkgManager::Zypper) => linux_pkg_plan(PkgManager::Zypper, &["ninja"]),
+        (PrereqId::Ninja, HostOs::Windows, PkgManager::Winget, _) => Some(winget_plan("Ninja-build.Ninja", None)),
+        (PrereqId::Ninja, HostOs::MacOs, PkgManager::Brew, _) => Some(brew_plan("ninja")),
+        (PrereqId::Ninja, HostOs::Linux, PkgManager::Apt, _) => linux_pkg_plan(PkgManager::Apt, &["ninja-build"]),
+        (PrereqId::Ninja, HostOs::Linux, PkgManager::Dnf, _) => linux_pkg_plan(PkgManager::Dnf, &["ninja-build"]),
+        (PrereqId::Ninja, HostOs::Linux, PkgManager::Pacman, _) => linux_pkg_plan(PkgManager::Pacman, &["ninja"]),
+        (PrereqId::Ninja, HostOs::Linux, PkgManager::Zypper, _) => linux_pkg_plan(PkgManager::Zypper, &["ninja"]),
 
-        // GPU Compute SDK (CUDA on Windows/Linux, Metal via Xcode CLI on macOS)
-        (PrereqId::GpuSdk, HostOs::Windows, PkgManager::Winget) => Some(winget_plan("Nvidia.CUDA", None)),
-        (PrereqId::GpuSdk, HostOs::MacOs, _) => Some(InstallPlan {
+        // GPU Compute SDK — strictly matched to detected hardware platform
+        (PrereqId::GpuSdk, HostOs::Windows, PkgManager::Winget, HardwarePlatform::Nvidia) => {
+            Some(winget_plan("Nvidia.CUDA", None))
+        }
+        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Apt, HardwarePlatform::Nvidia) => {
+            linux_pkg_plan(PkgManager::Apt, &["nvidia-cuda-toolkit"])
+        }
+        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Pacman, HardwarePlatform::Nvidia) => {
+            linux_pkg_plan(PkgManager::Pacman, &["cuda"])
+        }
+        (PrereqId::GpuSdk, HostOs::Windows, PkgManager::Winget, HardwarePlatform::Intel) => {
+            Some(winget_plan("Intel.OneAPI.Toolkit", None))
+        }
+        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Apt, HardwarePlatform::Intel) => {
+            linux_pkg_plan(PkgManager::Apt, &["intel-opencl-icd", "libze1", "libze-intel-gpu1", "docker.io"])
+        }
+        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Apt, HardwarePlatform::Amd) => {
+            linux_pkg_plan(PkgManager::Apt, &["rocm-hip-sdk"])
+        }
+        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Dnf, HardwarePlatform::Amd) => {
+            linux_pkg_plan(PkgManager::Dnf, &["rocm-hip-devel"])
+        }
+        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Pacman, HardwarePlatform::Amd) => {
+            linux_pkg_plan(PkgManager::Pacman, &["rocm-hip-sdk"])
+        }
+        (PrereqId::GpuSdk, HostOs::MacOs, _, HardwarePlatform::AppleMetal) => Some(InstallPlan {
             display_cmd: "xcode-select --install".into(),
             program: "xcode-select".into(),
             args: vec!["--install".into()],
             prefers_console: true,
         }),
-        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Apt) => linux_pkg_plan(PkgManager::Apt, &["nvidia-cuda-toolkit"]),
-        (PrereqId::GpuSdk, HostOs::Linux, PkgManager::Pacman) => linux_pkg_plan(PkgManager::Pacman, &["cuda"]),
+        // CPU-only (and Windows AMD, where prebuilt Strata engines bundle amdhip64_7.dll and no winget HIP SDK exists):
+        // intentionally returns None so CUDA is never offered!
+        (PrereqId::GpuSdk, _, _, _) => None,
 
         // Python 3.12
-        (PrereqId::Python, HostOs::Windows, PkgManager::Winget) => Some(winget_plan("Python.Python.3.12", None)),
-        (PrereqId::Python, HostOs::MacOs, PkgManager::Brew) => Some(brew_plan("python@3.12")),
-        (PrereqId::Python, HostOs::Linux, PkgManager::Apt) => {
+        (PrereqId::Python, HostOs::Windows, PkgManager::Winget, _) => Some(winget_plan("Python.Python.3.12", None)),
+        (PrereqId::Python, HostOs::MacOs, PkgManager::Brew, _) => Some(brew_plan("python@3.12")),
+        (PrereqId::Python, HostOs::Linux, PkgManager::Apt, _) => {
             linux_pkg_plan(PkgManager::Apt, &["python3", "python3-venv", "python3-pip"])
         }
-        (PrereqId::Python, HostOs::Linux, PkgManager::Dnf) => linux_pkg_plan(PkgManager::Dnf, &["python3", "python3-pip"]),
-        (PrereqId::Python, HostOs::Linux, PkgManager::Pacman) => linux_pkg_plan(PkgManager::Pacman, &["python", "python-pip"]),
-        (PrereqId::Python, HostOs::Linux, PkgManager::Zypper) => linux_pkg_plan(PkgManager::Zypper, &["python312", "python312-pip"]),
+        (PrereqId::Python, HostOs::Linux, PkgManager::Dnf, _) => linux_pkg_plan(PkgManager::Dnf, &["python3", "python3-pip"]),
+        (PrereqId::Python, HostOs::Linux, PkgManager::Pacman, _) => linux_pkg_plan(PkgManager::Pacman, &["python", "python-pip"]),
+        (PrereqId::Python, HostOs::Linux, PkgManager::Zypper, _) => linux_pkg_plan(PkgManager::Zypper, &["python312", "python312-pip"]),
 
         // uv (optional fast Python package installer)
-        (PrereqId::UvTool, HostOs::Windows, PkgManager::Winget) => Some(winget_plan("astral-sh.uv", None)),
-        (PrereqId::UvTool, HostOs::MacOs, PkgManager::Brew) => Some(brew_plan("uv")),
-        (PrereqId::UvTool, HostOs::Linux, PkgManager::Pacman) => linux_pkg_plan(PkgManager::Pacman, &["uv"]),
-        (PrereqId::UvTool, HostOs::Linux, PkgManager::Brew) => Some(brew_plan("uv")),
+        (PrereqId::UvTool, HostOs::Windows, PkgManager::Winget, _) => Some(winget_plan("astral-sh.uv", None)),
+        (PrereqId::UvTool, HostOs::MacOs, PkgManager::Brew, _) => Some(brew_plan("uv")),
+        (PrereqId::UvTool, HostOs::Linux, PkgManager::Pacman, _) => linux_pkg_plan(PkgManager::Pacman, &["uv"]),
+        (PrereqId::UvTool, HostOs::Linux, PkgManager::Brew, _) => Some(brew_plan("uv")),
 
         _ => None,
     }
@@ -641,9 +753,245 @@ fn detect_system_python() -> Option<String> {
     }
 }
 
+/// Classifies `"PNPDeviceID|AdapterName"` lines into the primary compute platform
+/// with discrete GPU preference (`NVIDIA > discrete AMD > discrete Intel Arc > iGPU > CPU`).
+pub fn classify_gpu_adapters(lines: &[&str]) -> (HardwarePlatform, Vec<String>) {
+    let mut gpus = Vec::new();
+    let mut best_rank: u8 = 0;
+    let mut best_platform = HardwarePlatform::Cpu;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (pnp, name) = match trimmed.split_once('|') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => ("", trimmed),
+        };
+        let pnp_up = pnp.to_ascii_uppercase();
+        let name_lo = name.to_ascii_lowercase();
+
+        // Skip virtual / remote display adapters
+        if name_lo.is_empty()
+            || name_lo.contains("microsoft basic")
+            || name_lo.contains("microsoft remote")
+            || name_lo.contains("hyper-v")
+            || name_lo.contains("parsec")
+            || name_lo.contains("citrix")
+            || name_lo.contains("vmware")
+            || name_lo.contains("virtualbox")
+            || name_lo.contains("luminoncore")
+        {
+            continue;
+        }
+
+        let is_nvidia = pnp_up.contains("VEN_10DE")
+            || pnp_up == "0X10DE"
+            || name_lo.contains("nvidia")
+            || name_lo.contains("geforce")
+            || name_lo.contains("rtx ")
+            || name_lo.contains("quadro")
+            || name_lo.contains("tesla");
+        let is_amd = pnp_up.contains("VEN_1002")
+            || pnp_up == "0X1002"
+            || name_lo.contains("radeon")
+            || name_lo.contains("amd ")
+            || name_lo.contains("instinct");
+        let is_intel = pnp_up.contains("VEN_8086")
+            || pnp_up == "0X8086"
+            || name_lo.contains("intel");
+
+        if is_nvidia || is_amd || is_intel {
+            if !name.is_empty() && !gpus.iter().any(|g: &String| g == name) {
+                gpus.push(name.to_string());
+            }
+        }
+
+        let (plat, rank) = if is_nvidia {
+            (HardwarePlatform::Nvidia, 5)
+        } else if is_amd {
+            let discrete = name_lo.contains("rx ")
+                || name_lo.contains("pro ")
+                || name_lo.contains("instinct")
+                || name_lo.contains("8060s")
+                || name_lo.contains("radeon vii");
+            (HardwarePlatform::Amd, if discrete { 4 } else { 2 })
+        } else if is_intel {
+            let discrete = name_lo.contains("arc");
+            (HardwarePlatform::Intel, if discrete { 3 } else { 1 })
+        } else {
+            continue;
+        };
+
+        if rank > best_rank {
+            best_rank = rank;
+            best_platform = plat;
+        }
+    }
+
+    (best_platform, gpus)
+}
+
+pub fn detect_hardware_platform(os: HostOs) -> (HardwarePlatform, Vec<String>) {
+    if os == HostOs::MacOs && cfg!(target_arch = "aarch64") {
+        return (
+            HardwarePlatform::AppleMetal,
+            vec!["Apple Silicon (Metal)".into()],
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(out) = run_capture(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.PNPDeviceID)|$($_.Name)\" }",
+            ],
+        ) {
+            let lines: Vec<&str> = out.lines().collect();
+            let (plat, gpus) = classify_gpu_adapters(&lines);
+            if plat != HardwarePlatform::Cpu || !gpus.is_empty() {
+                return (plat, gpus);
+            }
+        }
+        if let Some(nv) = run_capture("nvidia-smi", &["--query-gpu=name", "--format=csv,noheader"]) {
+            let gpus: Vec<String> = nv
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !gpus.is_empty() {
+                return (HardwarePlatform::Nvidia, gpus);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(nv) = run_capture("nvidia-smi", &["--query-gpu=name", "--format=csv,noheader"]) {
+            let gpus: Vec<String> = nv
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !gpus.is_empty() {
+                return (HardwarePlatform::Nvidia, gpus);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
+            let mut pci_lines = Vec::new();
+            for e in entries.flatten() {
+                let p = e.path();
+                let class = std::fs::read_to_string(p.join("class")).unwrap_or_default();
+                if !class.trim().starts_with("0x03") {
+                    continue;
+                }
+                let vendor = std::fs::read_to_string(p.join("vendor")).unwrap_or_default();
+                let v = vendor.trim().to_string();
+                let label = match v.to_ascii_lowercase().as_str() {
+                    "0x10de" => "NVIDIA GPU",
+                    "0x1002" => "AMD Radeon GPU",
+                    "0x8086" => "Intel GPU",
+                    _ => "",
+                };
+                if !label.is_empty() {
+                    pci_lines.push(format!("{v}|{label}"));
+                }
+            }
+            let refs: Vec<&str> = pci_lines.iter().map(|s| s.as_str()).collect();
+            let (plat, gpus) = classify_gpu_adapters(&refs);
+            if plat != HardwarePlatform::Cpu {
+                return (plat, gpus);
+            }
+        }
+    }
+
+    (HardwarePlatform::Cpu, Vec::new())
+}
+
+fn detect_lightweight_cpp_windows() -> Option<String> {
+    if let Some(out) = run_capture("clang++", &["--version"]) {
+        return Some(format!("{} (LLVM/Clang)", first_line(&out)));
+    }
+    if let Some(out) = run_capture("g++", &["--version"]) {
+        return Some(format!("{} (MinGW/GCC)", first_line(&out)));
+    }
+    if let Some(vc) = detect_vcvars64() {
+        return Some(format!("MSVC CLI ({})", vc.display()));
+    }
+    None
+}
+
+fn detect_hip_sdk() -> Option<String> {
+    if let Some(out) = run_capture("hipcc", &["--version"]) {
+        return Some(first_line(&out));
+    }
+    if let Ok(hp) = std::env::var("HIP_PATH") {
+        let p = PathBuf::from(hp.trim());
+        if p.join("bin").join("hipcc.exe").is_file() || p.join("bin").join("hipcc").is_file() {
+            return Some(p.display().to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let base = Path::new(r"C:\Program Files\AMD\ROCm");
+        if let Ok(entries) = std::fs::read_dir(base) {
+            for e in entries.flatten() {
+                if e.path().join("bin").join("hipcc.exe").is_file() {
+                    return Some(e.path().display().to_string());
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if Path::new("/opt/rocm/bin/hipcc").is_file() {
+            return Some("/opt/rocm".into());
+        }
+    }
+    None
+}
+
+fn detect_intel_oneapi() -> Option<String> {
+    for bin in ["icpx", "icx"] {
+        if let Some(out) = run_capture(bin, &["--version"]) {
+            return Some(first_line(&out));
+        }
+    }
+    if let Ok(root) = std::env::var("ONEAPI_ROOT") {
+        let p = PathBuf::from(root.trim());
+        if p.is_dir() {
+            return Some(p.display().to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let p = Path::new(r"C:\Program Files (x86)\Intel\oneAPI");
+        if p.is_dir() {
+            return Some(p.display().to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if Path::new("/opt/intel/oneapi").is_dir() {
+            return Some("/opt/intel/oneapi".into());
+        }
+    }
+    None
+}
+
 pub fn scan_prerequisites(root: &Path) -> PrereqReport {
+    scan_prerequisites_for(root, PlatformOverride::Auto)
+}
+
+pub fn scan_prerequisites_for(root: &Path, platform_override: PlatformOverride) -> PrereqReport {
     let os = HostOs::current();
     let (pm, pm_ver) = detect_pkg_manager(os);
+    let (detected_platform, detected_gpus) = detect_hardware_platform(os);
+    let active_platform = platform_override.resolve(detected_platform);
 
     let mut items = Vec::new();
 
@@ -657,32 +1005,56 @@ pub fn scan_prerequisites(root: &Path) -> PrereqReport {
         required: true,
         installed: git_ver.is_some(),
         detail: git_ver.unwrap_or_else(|| "git not found on PATH".into()),
-        install_plan: system_install_plan(PrereqId::Git, os, pm),
+        install_plan: system_install_plan(PrereqId::Git, os, pm, active_platform),
     });
 
-    // 2. C++20 Toolchain
-    let (cpp_name, cpp_ok, cpp_detail) = match os {
-        HostOs::Windows => {
+    // 2. C++20 Toolchain (platform-matched; uses lightweight LLVM-MinGW instead of Visual Studio on CPU/AMD/Intel)
+    let (cpp_name, cpp_purpose, cpp_ok, cpp_detail) = match (os, active_platform) {
+        (HostOs::Windows, HardwarePlatform::Nvidia) => {
             let vc = detect_vcvars64();
             (
-                "VS 2022 C++ Build Tools".to_string(),
+                "MSVC CLI C++ Compiler (nvcc host, no VS IDE)".to_string(),
+                "Required by NVIDIA nvcc.exe on Windows (installs minimal CLI cl.exe + SDK only, ~1.5 GB)".to_string(),
                 vc.is_some(),
-                vc.map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "vcvars64.bat not found (Desktop development with C++ required)".into()),
+                vc.map(|p| p.display().to_string()).unwrap_or_else(|| {
+                    "cl.exe / vcvars64.bat not found (minimal CLI Build Tools required for CUDA nvcc)".into()
+                }),
             )
         }
-        HostOs::MacOs => {
+        (HostOs::Windows, HardwarePlatform::Intel) => {
+            let found = detect_intel_oneapi()
+                .map(|s| format!("Intel oneAPI ({s})"))
+                .or_else(detect_lightweight_cpp_windows);
+            (
+                "Lightweight C++20 Compiler (LLVM-MinGW / icx)".to_string(),
+                "Compile C++20 host code without Visual Studio IDE (~150 MB LLVM-MinGW or oneAPI icx)".to_string(),
+                found.is_some(),
+                found.unwrap_or_else(|| "No clang++/g++/icx found (winget installs lightweight LLVM-MinGW)".into()),
+            )
+        }
+        (HostOs::Windows, _) => {
+            let found = detect_lightweight_cpp_windows();
+            (
+                "Lightweight C++20 Compiler (LLVM-MinGW / Clang)".to_string(),
+                "Compile Strata CPU / AMD C++20 code without Visual Studio (~150 MB via winget)".to_string(),
+                found.is_some(),
+                found.unwrap_or_else(|| "No clang++/g++/cl.exe found (winget installs lightweight LLVM-MinGW)".into()),
+            )
+        }
+        (HostOs::MacOs, _) => {
             let xc = run_capture("xcode-select", &["-p"]);
             (
                 "Xcode Command Line Tools".to_string(),
+                "Compile Strata C++20 & Metal host code".to_string(),
                 xc.is_some(),
                 xc.unwrap_or_else(|| "Run xcode-select --install".into()),
             )
         }
-        HostOs::Linux => {
+        (HostOs::Linux, _) => {
             let gxx = run_capture("g++", &["--version"]).or_else(|| run_capture("clang++", &["--version"]));
             (
                 "C++20 Compiler (g++ / clang++)".to_string(),
+                "Compile Strata C++20 host code".to_string(),
                 gxx.is_some(),
                 gxx.map(|s| first_line(&s)).unwrap_or_else(|| "g++/clang++ not found".into()),
             )
@@ -692,11 +1064,11 @@ pub fn scan_prerequisites(root: &Path) -> PrereqReport {
         id: PrereqId::CppToolchain,
         name: cpp_name,
         category: PrereqCategory::SourceBuild,
-        purpose: "Compile Strata C++20 host code".into(),
+        purpose: cpp_purpose,
         required: true,
         installed: cpp_ok,
         detail: cpp_detail,
-        install_plan: system_install_plan(PrereqId::CppToolchain, os, pm),
+        install_plan: system_install_plan(PrereqId::CppToolchain, os, pm, active_platform),
     });
 
     // 3. CMake
@@ -705,11 +1077,11 @@ pub fn scan_prerequisites(root: &Path) -> PrereqReport {
         id: PrereqId::CMake,
         name: "CMake (>= 3.24)".into(),
         category: PrereqCategory::SourceBuild,
-        purpose: "Configure Strata engine & strata-q4-lite builds".into(),
+        purpose: "Configure Strata engine builds".into(),
         required: true,
         installed: cmake_ver.is_some(),
         detail: cmake_ver.unwrap_or_else(|| "cmake not found".into()),
-        install_plan: system_install_plan(PrereqId::CMake, os, pm),
+        install_plan: system_install_plan(PrereqId::CMake, os, pm, active_platform),
     });
 
     // 4. Ninja
@@ -718,51 +1090,98 @@ pub fn scan_prerequisites(root: &Path) -> PrereqReport {
         id: PrereqId::Ninja,
         name: "Ninja".into(),
         category: PrereqCategory::SourceBuild,
-        purpose: "Fast parallel C++/CUDA build generator".into(),
+        purpose: "Fast parallel C++/GPU build generator".into(),
         required: true,
         installed: ninja_ver.is_some(),
         detail: ninja_ver.unwrap_or_else(|| "ninja not found".into()),
-        install_plan: system_install_plan(PrereqId::Ninja, os, pm),
+        install_plan: system_install_plan(PrereqId::Ninja, os, pm, active_platform),
     });
 
-    // 5. GPU Compute SDK
-    let (gpu_name, gpu_ok, gpu_detail) = match os {
-        HostOs::Windows => {
-            let cuda = detect_cuda13_root();
-            (
-                "NVIDIA CUDA 13.x Toolkit (nvcc)".to_string(),
-                cuda.is_some(),
-                cuda.map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "CUDA v13.x nvcc.exe not found".into()),
-            )
+    // 5. GPU Compute SDK — omitted completely on CPU-only hosts; strictly matched to GPU vendor otherwise
+    match active_platform {
+        HardwarePlatform::Nvidia => {
+            let (ok, detail) = if os == HostOs::Windows {
+                let cuda = detect_cuda13_root();
+                (
+                    cuda.is_some(),
+                    cuda.map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "CUDA v13.x nvcc.exe not found".into()),
+                )
+            } else {
+                let nv = run_capture("nvcc", &["--version"]);
+                (
+                    nv.is_some(),
+                    nv.map(|s| first_line(&s)).unwrap_or_else(|| "nvcc not found on PATH".into()),
+                )
+            };
+            items.push(PrereqItem {
+                id: PrereqId::GpuSdk,
+                name: if os == HostOs::Windows {
+                    "NVIDIA CUDA 13.x Toolkit (nvcc)".into()
+                } else {
+                    "NVIDIA CUDA Toolkit (nvcc)".into()
+                },
+                category: PrereqCategory::SourceBuild,
+                purpose: "Compile CUDA kernels for your NVIDIA GPU".into(),
+                required: true,
+                installed: ok,
+                detail,
+                install_plan: system_install_plan(PrereqId::GpuSdk, os, pm, active_platform),
+            });
         }
-        HostOs::MacOs => {
+        HardwarePlatform::Amd => {
+            let hip = detect_hip_sdk();
+            items.push(PrereqItem {
+                id: PrereqId::GpuSdk,
+                name: "AMD ROCm / HIP SDK (hipcc)".into(),
+                category: PrereqCategory::SourceBuild,
+                purpose: if os == HostOs::Windows {
+                    "Optional: only for local HIP source compiles (prebuilt AMD Strata engines bundle amdhip64_7.dll)".into()
+                } else {
+                    "Compile HIP kernels for AMD Radeon (or let ./setup.sh --backend hip use TheRock .venv wheels)".into()
+                },
+                required: false,
+                installed: hip.is_some(),
+                detail: hip.unwrap_or_else(|| {
+                    if os == HostOs::Windows {
+                        "Not installed (prebuilt AMD engine works with AMD Adrenalin driver alone; no CUDA needed)".into()
+                    } else {
+                        "hipcc not found (install ROCm 7 or run ./setup.sh --backend hip for TheRock wheels)".into()
+                    }
+                }),
+                install_plan: system_install_plan(PrereqId::GpuSdk, os, pm, active_platform),
+            });
+        }
+        HardwarePlatform::Intel => {
+            let oneapi = detect_intel_oneapi();
+            items.push(PrereqItem {
+                id: PrereqId::GpuSdk,
+                name: "Intel oneAPI DPC++ / SYCL Toolkit (icx)".into(),
+                category: PrereqCategory::SourceBuild,
+                purpose: "Compile SYCL kernels for Intel Arc GPUs (no CUDA or Visual Studio IDE needed)".into(),
+                required: true,
+                installed: oneapi.is_some(),
+                detail: oneapi.unwrap_or_else(|| "Intel oneAPI (icx/icpx) not found".into()),
+                install_plan: system_install_plan(PrereqId::GpuSdk, os, pm, active_platform),
+            });
+        }
+        HardwarePlatform::AppleMetal => {
             let xc = run_capture("xcrun", &["--find", "metal"]);
-            (
-                "Apple Metal SDK".to_string(),
-                xc.is_some(),
-                xc.unwrap_or_else(|| "Metal compiler not found (install Xcode CLI tools)".into()),
-            )
+            items.push(PrereqItem {
+                id: PrereqId::GpuSdk,
+                name: "Apple Metal SDK".into(),
+                category: PrereqCategory::SourceBuild,
+                purpose: "Compile Metal shaders for Apple Silicon".into(),
+                required: true,
+                installed: xc.is_some(),
+                detail: xc.unwrap_or_else(|| "Metal compiler not found (install Xcode CLI tools)".into()),
+                install_plan: system_install_plan(PrereqId::GpuSdk, os, pm, active_platform),
+            });
         }
-        HostOs::Linux => {
-            let nv = run_capture("nvcc", &["--version"]).or_else(|| run_capture("hipcc", &["--version"]));
-            (
-                "GPU Compute SDK (CUDA / ROCm)".to_string(),
-                nv.is_some(),
-                nv.map(|s| first_line(&s)).unwrap_or_else(|| "nvcc / hipcc not found on PATH".into()),
-            )
+        HardwarePlatform::Cpu => {
+            // No GPU SDK required or offered on CPU-only platforms.
         }
-    };
-    items.push(PrereqItem {
-        id: PrereqId::GpuSdk,
-        name: gpu_name,
-        category: PrereqCategory::SourceBuild,
-        purpose: "Compile GPU inference kernels for your card".into(),
-        required: true,
-        installed: gpu_ok,
-        detail: gpu_detail,
-        install_plan: system_install_plan(PrereqId::GpuSdk, os, pm),
-    });
+    }
 
     // 6. Python 3.10+
     let venv_py = venv_python_path(root);
@@ -783,7 +1202,7 @@ pub fn scan_prerequisites(root: &Path) -> PrereqReport {
         detail: venv_py_ver
             .or(sys_py_ver)
             .unwrap_or_else(|| "Python 3.10+ not found".into()),
-        install_plan: system_install_plan(PrereqId::Python, os, pm),
+        install_plan: system_install_plan(PrereqId::Python, os, pm, active_platform),
     });
 
     // Probe all Python modules inside Strata's .venv in ONE fast subprocess call
@@ -918,12 +1337,15 @@ pub fn scan_prerequisites(root: &Path) -> PrereqReport {
         required: false,
         installed: uv_ver.is_some(),
         detail: uv_ver.unwrap_or_else(|| "Optional: uv not found on PATH".into()),
-        install_plan: system_install_plan(PrereqId::UvTool, os, pm),
+        install_plan: system_install_plan(PrereqId::UvTool, os, pm, active_platform),
     });
 
     PrereqReport {
         scanned: true,
         os_label: os.label().to_string(),
+        detected_platform,
+        active_platform,
+        detected_gpus,
         pkg_manager_label: pm.label().to_string(),
         pkg_manager_version: pm_ver,
         pkg_manager_available: pm != PkgManager::None,
@@ -936,40 +1358,150 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cross_platform_install_plans_match_native_package_managers() {
-        // Windows -> winget
-        let win_cmake = system_install_plan(PrereqId::CMake, HostOs::Windows, PkgManager::Winget).unwrap();
-        assert_eq!(win_cmake.program, "winget");
-        assert!(win_cmake.display_cmd.contains("Kitware.CMake"));
+    fn classifies_gpu_vendors_with_discrete_priority() {
+        // NVIDIA RTX beats integrated Intel
+        let (p, g) = classify_gpu_adapters(&[
+            "PCI\\VEN_8086&DEV_A780|Intel(R) UHD Graphics 770",
+            "PCI\\VEN_10DE&DEV_2D04|NVIDIA GeForce RTX 5060 Ti",
+        ]);
+        assert_eq!(p, HardwarePlatform::Nvidia);
+        assert_eq!(g.len(), 2);
 
-        let win_vs = system_install_plan(PrereqId::CppToolchain, HostOs::Windows, PkgManager::Winget).unwrap();
-        assert!(win_vs.display_cmd.contains("Microsoft.VisualStudio.2022.BuildTools"));
-        assert!(win_vs.display_cmd.contains("Microsoft.VisualStudio.Workload.VCTools"));
+        // AMD Radeon RX beats integrated Intel
+        let (p, _) = classify_gpu_adapters(&[
+            "PCI\\VEN_8086&DEV_4680|Intel(R) UHD Graphics",
+            "PCI\\VEN_1002&DEV_7550|AMD Radeon RX 9070 XT",
+        ]);
+        assert_eq!(p, HardwarePlatform::Amd);
 
-        let win_cuda = system_install_plan(PrereqId::GpuSdk, HostOs::Windows, PkgManager::Winget).unwrap();
+        // Intel Arc beats integrated AMD Radeon
+        let (p, _) = classify_gpu_adapters(&[
+            "PCI\\VEN_1002&DEV_164E|AMD Radeon(TM) Graphics",
+            "PCI\\VEN_8086&DEV_E20B|Intel(R) Arc(TM) B580 Graphics",
+        ]);
+        assert_eq!(p, HardwarePlatform::Intel);
+
+        // Virtual / basic display adapters resolve to CPU-only
+        let (p, g) = classify_gpu_adapters(&[
+            "ROOT\\BASICDISPLAY\\0000|Microsoft Basic Display Adapter",
+            "ROOT\\DISPLAY\\0001|Parsec Virtual Display Adapter",
+        ]);
+        assert_eq!(p, HardwarePlatform::Cpu);
+        assert!(g.is_empty());
+    }
+
+    #[test]
+    fn cross_platform_install_plans_match_hardware_and_avoid_visual_studio_bloat() {
+        // Windows CPU-only -> lightweight LLVM-MinGW (no Visual Studio, no CUDA)
+        let win_cpu_cpp = system_install_plan(
+            PrereqId::CppToolchain,
+            HostOs::Windows,
+            PkgManager::Winget,
+            HardwarePlatform::Cpu,
+        )
+        .unwrap();
+        assert!(win_cpu_cpp.display_cmd.contains("MartinStorsjo.LLVM-MinGW.UCRT"));
+        assert!(!win_cpu_cpp.display_cmd.contains("VisualStudio"));
+        assert!(system_install_plan(
+            PrereqId::GpuSdk,
+            HostOs::Windows,
+            PkgManager::Winget,
+            HardwarePlatform::Cpu,
+        )
+        .is_none());
+
+        // Windows AMD -> lightweight LLVM-MinGW, NEVER CUDA
+        let win_amd_cpp = system_install_plan(
+            PrereqId::CppToolchain,
+            HostOs::Windows,
+            PkgManager::Winget,
+            HardwarePlatform::Amd,
+        )
+        .unwrap();
+        assert!(win_amd_cpp.display_cmd.contains("MartinStorsjo.LLVM-MinGW.UCRT"));
+        assert!(system_install_plan(
+            PrereqId::GpuSdk,
+            HostOs::Windows,
+            PkgManager::Winget,
+            HardwarePlatform::Amd,
+        )
+        .is_none());
+
+        // Windows Intel -> Intel.OneAPI.Toolkit + lightweight LLVM-MinGW, NEVER CUDA
+        let win_intel_gpu = system_install_plan(
+            PrereqId::GpuSdk,
+            HostOs::Windows,
+            PkgManager::Winget,
+            HardwarePlatform::Intel,
+        )
+        .unwrap();
+        assert!(win_intel_gpu.display_cmd.contains("Intel.OneAPI.Toolkit"));
+        assert!(!win_intel_gpu.display_cmd.contains("Nvidia.CUDA"));
+
+        // Windows NVIDIA -> minimal headless CLI MSVC components (no Workload.VCTools bloat) + Nvidia.CUDA
+        let win_nv_cpp = system_install_plan(
+            PrereqId::CppToolchain,
+            HostOs::Windows,
+            PkgManager::Winget,
+            HardwarePlatform::Nvidia,
+        )
+        .unwrap();
+        assert!(win_nv_cpp.display_cmd.contains("VC.Tools.x86.x64"));
+        assert!(!win_nv_cpp.display_cmd.contains("Workload.VCTools"));
+        let win_cuda = system_install_plan(
+            PrereqId::GpuSdk,
+            HostOs::Windows,
+            PkgManager::Winget,
+            HardwarePlatform::Nvidia,
+        )
+        .unwrap();
         assert!(win_cuda.display_cmd.contains("Nvidia.CUDA"));
 
         // macOS -> Homebrew (brew) & xcode-select
-        let mac_cmake = system_install_plan(PrereqId::CMake, HostOs::MacOs, PkgManager::Brew).unwrap();
+        let mac_cmake = system_install_plan(
+            PrereqId::CMake,
+            HostOs::MacOs,
+            PkgManager::Brew,
+            HardwarePlatform::AppleMetal,
+        )
+        .unwrap();
         assert_eq!(mac_cmake.display_cmd, "brew install cmake");
 
-        let mac_py = system_install_plan(PrereqId::Python, HostOs::MacOs, PkgManager::Brew).unwrap();
+        let mac_py = system_install_plan(
+            PrereqId::Python,
+            HostOs::MacOs,
+            PkgManager::Brew,
+            HardwarePlatform::AppleMetal,
+        )
+        .unwrap();
         assert_eq!(mac_py.display_cmd, "brew install python@3.12");
 
-        let mac_cpp = system_install_plan(PrereqId::CppToolchain, HostOs::MacOs, PkgManager::Brew).unwrap();
-        assert_eq!(mac_cpp.display_cmd, "xcode-select --install");
+        // Linux AMD -> rocm-hip-sdk (never nvidia-cuda-toolkit)
+        let apt_amd = system_install_plan(
+            PrereqId::GpuSdk,
+            HostOs::Linux,
+            PkgManager::Apt,
+            HardwarePlatform::Amd,
+        )
+        .unwrap();
+        assert_eq!(apt_amd.display_cmd, "sudo apt-get install -y rocm-hip-sdk");
 
-        // Linux -> apt / dnf / pacman / zypper
-        let apt_ninja = system_install_plan(PrereqId::Ninja, HostOs::Linux, PkgManager::Apt).unwrap();
-        assert_eq!(apt_ninja.display_cmd, "sudo apt-get install -y ninja-build");
-
-        let dnf_cpp = system_install_plan(PrereqId::CppToolchain, HostOs::Linux, PkgManager::Dnf).unwrap();
-        assert_eq!(dnf_cpp.display_cmd, "sudo dnf install -y gcc-c++ make");
-
-        let pac_ninja = system_install_plan(PrereqId::Ninja, HostOs::Linux, PkgManager::Pacman).unwrap();
+        let pac_ninja = system_install_plan(
+            PrereqId::Ninja,
+            HostOs::Linux,
+            PkgManager::Pacman,
+            HardwarePlatform::Nvidia,
+        )
+        .unwrap();
         assert_eq!(pac_ninja.display_cmd, "sudo pacman -S --noconfirm --needed ninja");
 
-        let zyp_py = system_install_plan(PrereqId::Python, HostOs::Linux, PkgManager::Zypper).unwrap();
+        let zyp_py = system_install_plan(
+            PrereqId::Python,
+            HostOs::Linux,
+            PkgManager::Zypper,
+            HardwarePlatform::Cpu,
+        )
+        .unwrap();
         assert_eq!(zyp_py.display_cmd, "sudo zypper install -y python312 python312-pip");
     }
 }

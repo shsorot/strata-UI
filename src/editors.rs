@@ -2,12 +2,20 @@
 use crate::api::LiveModelInfo;
 use crate::config_mgr::{list_profiles, parse_profile_flags};
 use crate::jsonc::{parse_jsonc, remove_nested_object_entry, upsert_nested_object_entry};
+use crate::unsloth;
 use crate::vscode_ext;
 use chrono::Local;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const STRATA_PLACEHOLDER_KEY: &str = "strata-local";
 
@@ -44,6 +52,8 @@ impl StrataModelInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EditorId {
     VsCode,
+    VsCodium,
+    UnslothStudio,
     Zed,
     OpenCode,
     Hermes,
@@ -58,6 +68,8 @@ pub enum EditorId {
 impl EditorId {
     pub const ALL: &'static [EditorId] = &[
         EditorId::VsCode,
+        EditorId::VsCodium,
+        EditorId::UnslothStudio,
         EditorId::Zed,
         EditorId::OpenCode,
         EditorId::Hermes,
@@ -72,6 +84,8 @@ impl EditorId {
     pub fn title(&self) -> &'static str {
         match self {
             EditorId::VsCode => "VS Code (Copilot Chat + settings.json)",
+            EditorId::VsCodium => "VSCodium (Open VSX Chat)",
+            EditorId::UnslothStudio => "Unsloth Studio / Desktop",
             EditorId::Zed => "Zed",
             EditorId::OpenCode => "OpenCode (Desktop & CLI)",
             EditorId::Hermes => "Hermes Agent",
@@ -87,6 +101,8 @@ impl EditorId {
     pub fn isolation_note(&self) -> &'static str {
         match self {
             EditorId::VsCode => "Installs local.strata-copilot-provider + edits only strata-copilot.serverUrl & strata/* customOAIModels",
+            EditorId::VsCodium => "Sets opencode.path (if OpenCode Chat is installed) & syncs only Strata's block in OpenCode / Continue",
+            EditorId::UnslothStudio => "Registers only 'Strata (Local)' (llama_cpp) in studio.db with WAL-safe SQLite backup (keeps Basalt, cloud APIs & training runs untouched)",
             EditorId::Zed => "Only edits language_models.openai_compatible[\"strata-local\"]",
             EditorId::OpenCode => "Only edits providers.strata (keeps comments, Basalt, cloud APIs & default model untouched)",
             EditorId::Hermes => "Only edits providers.strata YAML block (keeps comments, Basalt & default model untouched)",
@@ -110,6 +126,14 @@ pub struct DetectedEditor {
     pub configured_url: Option<String>,
     pub configured_models: Vec<String>,
     pub vscode_ext_installed: bool,
+    /// Active local web UI URL when detected (e.g. running Unsloth Studio server).
+    pub web_url: Option<String>,
+    /// Optional non-fatal detection warning (e.g. studio.db read issue or missing opencode.path).
+    pub warning: Option<String>,
+    /// VSCodium CLI path and detected Open VSX chat extensions.
+    pub codium_cli: Option<PathBuf>,
+    pub codium_has_opencode: bool,
+    pub codium_has_continue: bool,
     /// Runnable shell command for editors that select Strata per invocation (gets a `Copy Cmd` button).
     pub launch_cmd: Option<String>,
     /// Human-readable setup note (e.g. "Reload VS Code window"); displayed as info without a `Copy Cmd` button.
@@ -124,19 +148,21 @@ impl DetectedEditor {
         if self.id == EditorId::VsCode && !self.vscode_ext_installed {
             return false;
         }
+        if self.id == EditorId::VsCodium && ((!self.codium_has_opencode && !self.codium_has_continue) || self.warning.is_some()) {
+            return false;
+        }
         let expected_root = normalize_server_root(server_url);
         let expected_v1 = format!("{expected_root}/v1");
         if let Some(u) = &self.configured_url {
-            let norm = u.trim().trim_end_matches('/');
             if self.id == EditorId::ClaudeCode {
-                if !norm.eq_ignore_ascii_case(&expected_root) {
+                if !unsloth::urls_match(Some(u), &expected_root) {
                     return false;
                 }
             } else if self.id == EditorId::VsCode {
-                if !norm.eq_ignore_ascii_case(&expected_root) && !norm.eq_ignore_ascii_case(&expected_v1) {
+                if !unsloth::urls_match(Some(u), &expected_root) && !unsloth::urls_match(Some(u), &expected_v1) {
                     return false;
                 }
-            } else if !norm.eq_ignore_ascii_case(&expected_v1) {
+            } else if !unsloth::urls_match(Some(u), &expected_v1) {
                 return false;
             }
         }
@@ -390,25 +416,72 @@ fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn has_extension_in_dir(ext_dir: &Path, prefixes: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir(ext_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        prefixes
+            .iter()
+            .any(|p| name.starts_with(&p.to_ascii_lowercase()) || name.contains(&p.to_ascii_lowercase()))
+    })
+}
+
 fn has_vscode_extension_prefix(prefix: &str) -> bool {
     let Some(ext_dir) = vscode_ext::vscode_extensions_dir() else {
         return false;
     };
-    let Ok(entries) = fs::read_dir(ext_dir) else {
-        return false;
-    };
-    let lower = prefix.to_ascii_lowercase();
-    entries.flatten().any(|e| {
-        e.file_name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .starts_with(&lower)
-    })
+    has_extension_in_dir(&ext_dir, &[prefix])
+}
+
+fn find_opencode_cli() -> Option<PathBuf> {
+    let desktop_cli = localappdata_dir()
+        .join("Programs")
+        .join("ai.opencode.desktop")
+        .join("resources")
+        .join("opencode-cli.exe");
+    if desktop_cli.is_file() {
+        return Some(desktop_cli);
+    }
+    find_on_path(&["opencode.exe", "opencode.cmd", "opencode"])
+}
+
+fn find_codium_cli() -> Option<PathBuf> {
+    if let Some(p) = find_on_path(&["codium.cmd", "codium.exe", "codium"]) {
+        return Some(p);
+    }
+    let candidates = [
+        localappdata_dir().join("Programs").join("VSCodium").join("bin").join("codium.cmd"),
+        PathBuf::from(r"C:\Program Files\VSCodium\bin\codium.cmd"),
+        localappdata_dir().join("Programs").join("VSCodium").join("VSCodium.exe"),
+        PathBuf::from(r"C:\Program Files\VSCodium\VSCodium.exe"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn editor_config_path(id: EditorId) -> PathBuf {
     match id {
         EditorId::VsCode => appdata_dir().join("Code").join("User").join("settings.json"),
+        EditorId::VsCodium => {
+            if cfg!(windows) {
+                appdata_dir().join("VSCodium").join("User").join("settings.json")
+            } else if cfg!(target_os = "macos") {
+                home_dir()
+                    .join("Library")
+                    .join("Application Support")
+                    .join("VSCodium")
+                    .join("User")
+                    .join("settings.json")
+            } else {
+                home_dir()
+                    .join(".config")
+                    .join("VSCodium")
+                    .join("User")
+                    .join("settings.json")
+            }
+        }
+        EditorId::UnslothStudio => unsloth::resolve_unsloth_studio_root(&home_dir()).join("studio.db"),
         EditorId::Zed => appdata_dir().join("Zed").join("settings.json"),
         EditorId::OpenCode => {
             let dir = home_dir().join(".config").join("opencode");
@@ -436,21 +509,27 @@ pub fn editor_config_path(id: EditorId) -> PathBuf {
     }
 }
 
-pub fn detect_all_editors(active_model_id: &str) -> Vec<DetectedEditor> {
+pub fn detect_all_editors(active_model_id: &str, server_url: &str) -> Vec<DetectedEditor> {
     EditorId::ALL
         .iter()
-        .map(|&id| detect_editor(id, active_model_id))
+        .map(|&id| detect_editor(id, active_model_id, server_url))
         .collect()
 }
 
-pub fn detect_editor(id: EditorId, active_model_id: &str) -> DetectedEditor {
+pub fn detect_editor(id: EditorId, active_model_id: &str, server_url: &str) -> DetectedEditor {
     let config_path = editor_config_path(id);
+    let expected_v1 = openai_base_url(server_url);
     let mut installed = false;
     let mut reason = String::new();
     let mut configured = false;
     let mut configured_url = None;
     let mut configured_models = Vec::new();
     let mut vscode_ext_installed = false;
+    let mut web_url = None;
+    let mut warning = None;
+    let mut codium_cli = None;
+    let mut codium_has_opencode = false;
+    let mut codium_has_continue = false;
     let mut launch_cmd = None;
     let mut setup_note = None;
 
@@ -500,6 +579,181 @@ pub fn detect_editor(id: EditorId, active_model_id: &str) -> DetectedEditor {
             configured = vscode_ext_installed || !model_set.is_empty();
             configured_models = model_set;
             setup_note = Some("Reload VS Code window (Ctrl+Shift+P -> Developer: Reload Window) to see Strata in Copilot Chat".into());
+        }
+        EditorId::VsCodium => {
+            let ext_root = home_dir().join(".vscode-oss").join("extensions");
+            codium_cli = find_codium_cli();
+            codium_has_opencode = has_extension_in_dir(
+                &ext_root,
+                &["opencode-chat", "sst-dev.opencode", "kwickramasekara.opencode-chat"],
+            );
+            codium_has_continue = has_extension_in_dir(&ext_root, &["continue.continue"]);
+            let user_dir_exists = config_path.parent().map(|p| p.is_dir()).unwrap_or(false);
+
+            installed = config_path.is_file()
+                || codium_cli.is_some()
+                || user_dir_exists
+                || codium_has_opencode
+                || codium_has_continue;
+
+            let mut parts = Vec::new();
+            if codium_cli.is_some() {
+                parts.push("codium CLI");
+            }
+            if config_path.is_file() {
+                parts.push("settings.json");
+            }
+            if codium_has_opencode {
+                parts.push("OpenCode Chat ext");
+            }
+            if codium_has_continue {
+                parts.push("Continue ext");
+            }
+            reason = if parts.is_empty() {
+                "Found VSCodium profile".into()
+            } else {
+                parts.join(" + ")
+            };
+
+            let mut opencode_path_ok = find_on_path(&["opencode.exe", "opencode.cmd", "opencode"]).is_some();
+            if let Ok(raw) = fs::read_to_string(&config_path) {
+                if let Ok(v) = parse_jsonc(&raw) {
+                    if let Some(p) = v.get("opencode.path").and_then(|s| s.as_str()) {
+                        if Path::new(p.trim()).is_file() {
+                            opencode_path_ok = true;
+                        }
+                    }
+                }
+            }
+
+            if codium_has_opencode {
+                let oc_ed = detect_editor(EditorId::OpenCode, active_model_id, server_url);
+                if oc_ed.configured {
+                    configured = true;
+                    configured_url = oc_ed.configured_url;
+                    configured_models = oc_ed.configured_models;
+                }
+                if !opencode_path_ok {
+                    warning = Some(if find_opencode_cli().is_some() {
+                        "OpenCode Chat ext is installed, but opencode.path is unset in VSCodium settings.json — click Configure Strata to set it automatically.".into()
+                    } else {
+                        "OpenCode Chat ext is installed, but no opencode CLI executable was found. Install OpenCode or install Continue below.".into()
+                    });
+                }
+            }
+            if codium_has_continue {
+                let cont_ed = detect_editor(EditorId::Continue, active_model_id, server_url);
+                if cont_ed.configured {
+                    configured = true;
+                    if configured_url.is_none() {
+                        configured_url = cont_ed.configured_url;
+                    }
+                    if configured_models.is_empty() {
+                        configured_models = cont_ed.configured_models;
+                    }
+                }
+            }
+
+            setup_note = Some(if codium_has_opencode && codium_has_continue {
+                "Syncs Strata in both OpenCode Chat (opencode.path + opencode.jsonc) and Continue (~/.continue/config.json).".into()
+            } else if codium_has_opencode {
+                "Uses OpenCode Chat sidebar: ensures opencode.path in VSCodium settings.json and syncs providers.strata.".into()
+            } else if codium_has_continue {
+                "Uses Continue sidebar: syncs Strata models into ~/.continue/config.json.".into()
+            } else {
+                "VSCodium has no built-in Chat UI. Click 'Install Continue' or 'Install OpenCode Chat' from Open VSX.".into()
+            });
+        }
+        EditorId::UnslothStudio => {
+            let home = home_dir();
+            let local = localappdata_dir();
+            let roaming = appdata_dir();
+            let studio_root = unsloth::resolve_unsloth_studio_root(&home);
+            let db_exists = config_path.is_file();
+
+            let desktop_candidates: Vec<PathBuf> = if cfg!(windows) {
+                vec![
+                    local.join("Unsloth Studio (Desktop)").join("unsloth-studio.exe"),
+                    local.join("Programs").join("Unsloth Studio (Desktop)").join("unsloth-studio.exe"),
+                    local.join("Programs").join("Unsloth").join("unsloth-studio.exe"),
+                ]
+            } else if cfg!(target_os = "macos") {
+                vec![PathBuf::from("/Applications/Unsloth.app/Contents/MacOS/Unsloth")]
+            } else {
+                vec![
+                    home.join(".local").join("bin").join("unsloth-studio"),
+                    PathBuf::from("/usr/bin/unsloth-studio"),
+                ]
+            };
+            let desktop_exe = desktop_candidates.into_iter().find(|p| p.is_file());
+            let venv_cli = if cfg!(windows) {
+                studio_root.join("unsloth_studio").join("Scripts").join("unsloth.exe")
+            } else {
+                studio_root.join("unsloth_studio").join("bin").join("unsloth")
+            };
+            let cli_found = desktop_exe.is_some()
+                || venv_cli.is_file()
+                || find_on_path(&["unsloth-studio.exe", "unsloth.exe", "unsloth"]).is_some();
+
+            let shell_dir_exists = if cfg!(windows) {
+                local.join("ai.unsloth.studio").is_dir() || roaming.join("ai.unsloth.studio").is_dir()
+            } else if cfg!(target_os = "macos") {
+                home.join("Library")
+                    .join("Application Support")
+                    .join("ai.unsloth.studio")
+                    .is_dir()
+            } else {
+                home.join(".config").join("ai.unsloth.studio").is_dir()
+                    || home.join(".local").join("share").join("ai.unsloth.studio").is_dir()
+            };
+
+            web_url = unsloth::detect_running_unsloth_url(&studio_root);
+            installed = db_exists
+                || cli_found
+                || shell_dir_exists
+                || studio_root.join(".unsloth-studio-owned").is_file();
+
+            let mut parts = Vec::new();
+            if desktop_exe.is_some() || shell_dir_exists {
+                parts.push("Desktop app");
+            } else if cli_found {
+                parts.push("CLI");
+            }
+            if db_exists {
+                parts.push("studio.db");
+            }
+            if web_url.is_some() {
+                parts.push("Running");
+            }
+
+            if db_exists {
+                match unsloth::inspect_unsloth_db(&config_path, &expected_v1) {
+                    Ok(Some(info)) => {
+                        configured = info.is_enabled;
+                        configured_url = Some(info.base_url);
+                        configured_models = info.models;
+                        parts.push(match info.provider_type.as_str() {
+                            "llama_cpp" => "type:llama_cpp",
+                            "custom" => "type:custom",
+                            "vllm" => "type:vllm",
+                            _ => "provider configured",
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warning = Some(e);
+                    }
+                }
+            }
+            reason = if parts.is_empty() {
+                "Found Unsloth Studio".into()
+            } else {
+                parts.join(" + ")
+            };
+            setup_note = Some(
+                "Reload Unsloth Desktop (Ctrl+R) and click the Cloud ('Connected models') icon in the model picker to use Strata models."
+                    .into(),
+            );
         }
         EditorId::Zed => {
             let zed_exe = localappdata_dir().join("Programs").join("Zed").join("Zed.exe");
@@ -766,6 +1020,11 @@ pub fn detect_editor(id: EditorId, active_model_id: &str) -> DetectedEditor {
         configured_url,
         configured_models,
         vscode_ext_installed,
+        web_url,
+        warning,
+        codium_cli,
+        codium_has_opencode,
+        codium_has_continue,
         launch_cmd,
         setup_note,
     }
@@ -1311,12 +1570,13 @@ pub fn configure_editor(
     id: EditorId,
     models: &[StrataModelInfo],
     server_url: &str,
+    strata_root: Option<&Path>,
 ) -> Result<String, String> {
     if models.is_empty() {
         return Err("Select at least one Strata model to sync.".into());
     }
     let path = editor_config_path(id);
-    configure_editor_at(id, &path, models, server_url, true)
+    configure_editor_at(id, &path, models, server_url, true, strata_root)
 }
 
 pub fn configure_editor_at(
@@ -1325,6 +1585,7 @@ pub fn configure_editor_at(
     models: &[StrataModelInfo],
     server_url: &str,
     touch_vscode_ext: bool,
+    strata_root: Option<&Path>,
 ) -> Result<String, String> {
     let root_url = normalize_server_root(server_url);
     match id {
@@ -1378,6 +1639,56 @@ pub fn configure_editor_at(
                 "Configured VS Code (local.strata-copilot-provider + settings.json) with {} model(s). Reload VS Code window.",
                 models.len()
             ))
+        }
+        EditorId::VsCodium => {
+            let ext_root = home_dir().join(".vscode-oss").join("extensions");
+            let has_oc = has_extension_in_dir(
+                &ext_root,
+                &["opencode-chat", "sst-dev.opencode", "kwickramasekara.opencode-chat"],
+            );
+            let has_cont = has_extension_in_dir(&ext_root, &["continue.continue"]);
+            let mut steps = Vec::new();
+
+            if has_oc {
+                if let Some(cli) = find_opencode_cli() {
+                    let raw = fs::read_to_string(path).unwrap_or_else(|_| "{\n}\n".into());
+                    let updated = upsert_nested_object_entry(
+                        &raw,
+                        &[],
+                        "opencode.path",
+                        &Value::String(cli.display().to_string()),
+                    )?;
+                    let _ = write_with_backup(path, &updated)?;
+                    steps.push("opencode.path set".to_string());
+                    let oc_path = editor_config_path(EditorId::OpenCode);
+                    let _ = configure_editor_at(EditorId::OpenCode, &oc_path, models, &root_url, false, strata_root)?;
+                    steps.push(format!("OpenCode synced ({} model(s))", models.len()));
+                    let _ = reload_opencode_cli(&cli);
+                } else {
+                    let oc_path = editor_config_path(EditorId::OpenCode);
+                    let _ = configure_editor_at(EditorId::OpenCode, &oc_path, models, &root_url, false, strata_root)?;
+                    steps.push(format!("OpenCode synced ({} model(s))", models.len()));
+                }
+            }
+
+            if has_cont {
+                let cont_path = editor_config_path(EditorId::Continue);
+                let _ = configure_editor_at(EditorId::Continue, &cont_path, models, &root_url, false, strata_root)?;
+                steps.push(format!("Continue synced ({} model(s))", models.len()));
+            }
+
+            if steps.is_empty() {
+                let cont_path = editor_config_path(EditorId::Continue);
+                let _ = configure_editor_at(EditorId::Continue, &cont_path, models, &root_url, false, strata_root)?;
+                return Ok(format!(
+                    "Pre-synced Continue config with {} Strata model(s). Click 'Install Continue' or 'Install OpenCode Chat' to add a Chat sidebar to VSCodium.",
+                    models.len()
+                ));
+            }
+            Ok(format!("Configured VSCodium: {}.", steps.join(" + ")))
+        }
+        EditorId::UnslothStudio => {
+            unsloth::upsert_unsloth_strata_provider(strata_root, path, models, &root_url)
         }
         EditorId::Zed => {
             let raw = fs::read_to_string(path).unwrap_or_else(|_| "{\n}\n".into());
@@ -1489,15 +1800,21 @@ pub fn configure_editor_at(
     }
 }
 
-pub fn remove_editor_strata(id: EditorId) -> Result<String, String> {
+pub fn remove_editor_strata(
+    id: EditorId,
+    server_url: &str,
+    strata_root: Option<&Path>,
+) -> Result<String, String> {
     let path = editor_config_path(id);
-    remove_editor_strata_at(id, &path, true)
+    remove_editor_strata_at(id, &path, true, server_url, strata_root)
 }
 
 pub fn remove_editor_strata_at(
     id: EditorId,
     path: &Path,
     touch_vscode_ext: bool,
+    server_url: &str,
+    strata_root: Option<&Path>,
 ) -> Result<String, String> {
     match id {
         EditorId::VsCode => {
@@ -1544,6 +1861,32 @@ pub fn remove_editor_strata_at(
             } else {
                 Ok("No Strata entries found in VS Code.".into())
             }
+        }
+        EditorId::VsCodium => {
+            // Preserve shared opencode.path in VSCodium settings.json; remove only Strata's provider blocks.
+            let mut parts = Vec::new();
+            let oc_path = editor_config_path(EditorId::OpenCode);
+            if oc_path.is_file() {
+                let msg = remove_editor_strata_at(EditorId::OpenCode, &oc_path, false, server_url, strata_root)?;
+                if msg.starts_with("Removed") {
+                    parts.push(msg);
+                }
+            }
+            let cont_path = editor_config_path(EditorId::Continue);
+            if cont_path.is_file() {
+                let msg = remove_editor_strata_at(EditorId::Continue, &cont_path, false, server_url, strata_root)?;
+                if msg.starts_with("Removed") {
+                    parts.push(msg);
+                }
+            }
+            if parts.is_empty() {
+                Ok("No Strata entries found in VSCodium chat extensions.".into())
+            } else {
+                Ok(parts.join(" "))
+            }
+        }
+        EditorId::UnslothStudio => {
+            unsloth::remove_unsloth_strata_provider(strata_root, path, server_url)
         }
         EditorId::Zed => {
             let Ok(raw) = fs::read_to_string(path) else {
@@ -1665,6 +2008,16 @@ pub fn preview_editor_snippet(id: EditorId, models: &[StrataModelInfo], server_u
                 serde_json::to_string_pretty(&obj).unwrap_or_default()
             )
         }
+        EditorId::VsCodium => {
+            let cli_hint = find_opencode_cli()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<opencode-cli>".into());
+            format!(
+                "// VSCodium settings.json (if OpenCode Chat ext is installed):\n{}\n\n// + Syncs providers.strata (OpenCode) and/or Strata entries (Continue)",
+                serde_json::to_string_pretty(&json!({ "opencode.path": cli_hint })).unwrap_or_default()
+            )
+        }
+        EditorId::UnslothStudio => unsloth::preview_unsloth_row(models, &root),
         EditorId::Zed => serde_json::to_string_pretty(&json!({
             "language_models": {
                 "openai_compatible": {
@@ -1709,6 +2062,68 @@ pub fn preview_editor_snippet(id: EditorId, models: &[StrataModelInfo], server_u
             }
         }))
         .unwrap_or_default(),
+    }
+}
+
+fn reload_opencode_cli(cli: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(cli);
+    cmd.arg("reload");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn install_codium_extension(cli: &Path, extension_id: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let mut cmd = if cli
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false)
+    {
+        let mut c = Command::new("cmd");
+        c.raw_arg(format!(
+            "/C \"\"{}\" --install-extension \"{}\"",
+            cli.display(),
+            extension_id
+        ));
+        c
+    } else {
+        let mut c = Command::new(cli);
+        c.args(["--install-extension", extension_id]);
+        c
+    };
+
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(cli);
+        c.args(["--install-extension", extension_id]);
+        c
+    };
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed invoking VSCodium CLI: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(format!(
+            "Installed {extension_id} in VSCodium ({}).",
+            stdout.lines().last().unwrap_or("OK")
+        ))
+    } else {
+        Err(format!(
+            "Extension install failed: {}",
+            if stderr.is_empty() { stdout } else { stderr }
+        ))
     }
 }
 
@@ -1840,7 +2255,7 @@ base_url = \"https://generativelanguage.googleapis.com\"
 "#;
         fs::write(&p, initial).unwrap();
         let models = sample_models();
-        configure_editor_at(EditorId::VsCode, &p, &models, "http://127.0.0.1:8081", false).unwrap();
+        configure_editor_at(EditorId::VsCode, &p, &models, "http://127.0.0.1:8081", false, None).unwrap();
         let after = fs::read_to_string(&p).unwrap();
         assert!(after.contains("// User comment"));
         let v = parse_jsonc(&after).unwrap();
@@ -1849,7 +2264,7 @@ base_url = \"https://generativelanguage.googleapis.com\"
         assert!(v["github.copilot.chat.customOAIModels"]["strata/qwen4-35b-a3b-compact-uncensored"].is_object());
         assert!(v["github.copilot.chat.customOAIModels"]["strata/qwen4-35b-a3b-compact"].is_object());
 
-        remove_editor_strata_at(EditorId::VsCode, &p, false).unwrap();
+        remove_editor_strata_at(EditorId::VsCode, &p, false, "http://127.0.0.1:8081", None).unwrap();
         let after_rm = fs::read_to_string(&p).unwrap();
         assert!(after_rm.contains("// User comment"));
         let v2 = parse_jsonc(&after_rm).unwrap();
@@ -1878,7 +2293,7 @@ base_url = \"https://generativelanguage.googleapis.com\"
 "#,
         )
         .unwrap();
-        configure_editor_at(EditorId::Zed, &zed_p, &models, "http://127.0.0.1:8081", false).unwrap();
+        configure_editor_at(EditorId::Zed, &zed_p, &models, "http://127.0.0.1:8081", false, None).unwrap();
         let zed_after = fs::read_to_string(&zed_p).unwrap();
         assert!(zed_after.contains("/* keep zed comment */"));
         let zv = parse_jsonc(&zed_after).unwrap();
@@ -1891,7 +2306,7 @@ base_url = \"https://generativelanguage.googleapis.com\"
                 .len(),
             2
         );
-        remove_editor_strata_at(EditorId::Zed, &zed_p, false).unwrap();
+        remove_editor_strata_at(EditorId::Zed, &zed_p, false, "http://127.0.0.1:8081", None).unwrap();
         let zv2 = parse_jsonc(&fs::read_to_string(&zed_p).unwrap()).unwrap();
         assert!(zv2["language_models"]["openai_compatible"].get("strata-local").is_none());
         assert_eq!(zv2["language_models"]["llama.cpp"]["api_url"], "http://127.0.0.1:8080");
@@ -1911,7 +2326,7 @@ base_url = \"https://generativelanguage.googleapis.com\"
 "#,
         )
         .unwrap();
-        configure_editor_at(EditorId::OpenCode, &oc_p, &models, "http://127.0.0.1:8081", false).unwrap();
+        configure_editor_at(EditorId::OpenCode, &oc_p, &models, "http://127.0.0.1:8081", false, None).unwrap();
         let oc_after = fs::read_to_string(&oc_p).unwrap();
         assert!(oc_after.contains("// keep opencode comment"));
         let ov = parse_jsonc(&oc_after).unwrap();
@@ -1932,11 +2347,11 @@ base_url = \"https://generativelanguage.googleapis.com\"
 "#,
         )
         .unwrap();
-        configure_editor_at(EditorId::Continue, &cont_p, &models, "http://127.0.0.1:8081", false).unwrap();
+        configure_editor_at(EditorId::Continue, &cont_p, &models, "http://127.0.0.1:8081", false, None).unwrap();
         let cv = parse_jsonc(&fs::read_to_string(&cont_p).unwrap()).unwrap();
         assert_eq!(cv["models"].as_array().unwrap().len(), 3);
         assert_eq!(cv["models"][0]["title"], "Claude Sonnet");
-        remove_editor_strata_at(EditorId::Continue, &cont_p, false).unwrap();
+        remove_editor_strata_at(EditorId::Continue, &cont_p, false, "http://127.0.0.1:8081", None).unwrap();
         let cv2 = parse_jsonc(&fs::read_to_string(&cont_p).unwrap()).unwrap();
         assert_eq!(cv2["models"].as_array().unwrap().len(), 1);
         assert_eq!(cv2["models"][0]["title"], "Claude Sonnet");

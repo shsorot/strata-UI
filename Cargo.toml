@@ -1,6 +1,6 @@
 [package]
 name = "strata-ui"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Ultra-lightweight native Rust control, monitor, source builder, and Hugging Face bundle manager for Niko1221/Strata"
 license = "MIT"
@@ -14,6 +14,7 @@ serde_json = "1"
 sha2 = "0.10"
 chrono = "0.4"
 rfd = "0.15"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 
 [profile.release]
 opt-level = "s"

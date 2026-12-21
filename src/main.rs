@@ -3,12 +3,15 @@
 mod api;
 mod config_mgr;
 mod editors;
+mod fit;
 mod hf;
 mod icon_art;
 mod jsonc;
+mod markdown;
 mod prereqs;
 mod process;
 mod theme;
+mod unsloth;
 mod vscode_ext;
 
 use api::{post_control_async, run_quick_prompt, send_chat_stream, spawn_poller, TelemetryState};
@@ -18,13 +21,21 @@ use config_mgr::{
     ProfileEntry, ProfileFlags, UiPrefs, OFFICIAL_STRATA_REPO,
 };
 use editors::{
-    collect_profile_models, configure_editor, detect_all_editors, merge_live_models,
-    normalize_server_root, openai_base_url, preview_editor_snippet, remove_editor_strata,
-    DetectedEditor, EditorId, StrataModelInfo,
+    collect_profile_models, configure_editor, detect_all_editors, install_codium_extension,
+    merge_live_models, normalize_server_root, openai_base_url, preview_editor_snippet,
+    remove_editor_strata, DetectedEditor, EditorId, StrataModelInfo,
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
-use hf::{BundleRole, HfManager};
-use prereqs::{PrereqCategory, PrereqManager};
+use fit::{
+    assess_bundle_fit, assess_file_fit, detect_system_memory, estimate_repo_fit_heuristic,
+    extract_readme_memory_hints, FitTier, SystemMemoryProfile,
+};
+use hf::{
+    file_disk_status, hf_repo_url, BundleRole, FileDiskStatus, HfManager, HfModelCard,
+    TrackedStatus,
+};
+use markdown::render_markdown;
+use prereqs::{PlatformOverride, PrereqCategory, PrereqManager};
 use process::{BuildTarget, ProcessManager};
 use serde_json::json;
 use std::collections::HashSet;
@@ -58,6 +69,12 @@ enum SystemSubTab {
     BuildGit,
     Prerequisites,
     PrefsBackups,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HfRightView {
+    Files,
+    ModelCard,
 }
 
 struct StrataUiApp {
@@ -104,9 +121,16 @@ struct StrataUiApp {
     hf_sort: String,
     hf_loaded: bool,
     bundle_profile_slug: String,
+    hf_right_view: HfRightView,
+    hf_card_popout_open: bool,
+    hf_card_show_raw: bool,
+    hf_card_copied_code: Option<(usize, Instant)>,
+    hf_only_fits: bool,
+    sys_mem: Arc<Mutex<SystemMemoryProfile>>,
 
     // Build & Settings
     pull_before_build: bool,
+    prereq_platform_override: PlatformOverride,
     prereq_visible_console: bool,
     prereq_banner_dismissed: bool,
     backup_label: String,
@@ -156,7 +180,19 @@ impl StrataUiApp {
         proc_mgr.refresh_git_and_toolchain(root.clone(), false);
 
         let prereqs = PrereqManager::default();
-        prereqs.scan_async(root.clone());
+        prereqs.scan_async(root.clone(), PlatformOverride::Auto);
+
+        let hf = HfManager::default();
+        hf.refresh_tracked(&PathBuf::from(&prefs.models_dir));
+
+        let sys_mem = Arc::new(Mutex::new(SystemMemoryProfile::default()));
+        {
+            let mem_arc = sys_mem.clone();
+            std::thread::spawn(move || {
+                let detected = detect_system_memory();
+                *mem_arc.lock().unwrap() = detected;
+            });
+        }
 
         let cached_profile_models = collect_profile_models(&root, &prefs.selected_profile);
         let backups = list_backups(&root);
@@ -168,7 +204,7 @@ impl StrataUiApp {
             telemetry,
             proc_mgr,
             prereqs,
-            hf: HfManager::default(),
+            hf,
             page: Page::Monitor,
             monitor_tab: MonitorSubTab::Overview,
             system_tab: SystemSubTab::BuildGit,
@@ -194,7 +230,14 @@ impl StrataUiApp {
             hf_sort: "downloads".into(),
             hf_loaded: false,
             bundle_profile_slug: "custom-strata".into(),
+            hf_right_view: HfRightView::Files,
+            hf_card_popout_open: false,
+            hf_card_show_raw: false,
+            hf_card_copied_code: None,
+            hf_only_fits: false,
+            sys_mem,
             pull_before_build: true,
+            prereq_platform_override: PlatformOverride::Auto,
             prereq_visible_console: true,
             prereq_banner_dismissed: false,
             backup_label: String::new(),
@@ -238,7 +281,7 @@ impl StrataUiApp {
     }
 
     fn rescan_editors(&mut self) {
-        self.detected_editors = detect_all_editors(&self.profile_flags.model_name);
+        self.detected_editors = detect_all_editors(&self.profile_flags.model_name, &self.prefs.server_url);
     }
 
     fn refresh_profiles_and_backups(&mut self) {
@@ -310,7 +353,7 @@ impl StrataUiApp {
         self.load_selected_profile();
         self.rescan_editors();
         self.proc_mgr.refresh_git_and_toolchain(new_root.clone(), false);
-        self.prereqs.scan_async(new_root.clone());
+        self.prereqs.scan_async(new_root.clone(), self.prereq_platform_override);
         self.notify(format!("Strata folder set to {}", new_root.display()), pal.accent);
     }
 
@@ -463,6 +506,7 @@ impl StrataUiApp {
         let build_busy = self.proc_mgr.build_running.load(Ordering::SeqCst)
             || self.prereqs.installing.load(Ordering::SeqCst);
         let dl_busy = self.hf.download.lock().unwrap().active;
+        let incomplete_dl_n = self.hf.incomplete_count();
         let detected_n = self.detected_editors.iter().filter(|e| e.installed).count();
         let req_missing_n = {
             let rep = self.prereqs.report.lock().unwrap();
@@ -474,6 +518,13 @@ impl StrataUiApp {
             format!("Build & Settings (!{req_missing_n})")
         } else {
             "Build & Settings".to_string()
+        };
+        let (hf_tab_lbl, hf_tab_badge) = if dl_busy {
+            ("HF Bundles (DL)".to_string(), Some(pal.accent))
+        } else if incomplete_dl_n > 0 {
+            (format!("HF Bundles (!{incomplete_dl_n})"), Some(pal.warn))
+        } else {
+            ("HF Bundles".to_string(), None)
         };
         let nav_items = [
             (Page::Monitor, "Monitor".to_string(), None),
@@ -488,11 +539,7 @@ impl StrataUiApp {
                 None,
             ),
             (Page::Editors, format!("Editors ({detected_n})"), None),
-            (
-                Page::HfBundles,
-                if dl_busy { "HF Bundles (DL)".into() } else { "HF Bundles".into() },
-                if dl_busy { Some(pal.accent) } else { None },
-            ),
+            (Page::HfBundles, hf_tab_lbl, hf_tab_badge),
             (
                 Page::BuildSettings,
                 build_tab_lbl,
@@ -517,9 +564,12 @@ impl StrataUiApp {
                 .min_size(Vec2::new(avail_w, 33.0));
             if ui.add(btn).clicked() {
                 self.page = p;
-                if p == Page::HfBundles && !self.hf_loaded {
-                    self.hf_loaded = true;
-                    self.hf.search(self.hf_query.clone(), &self.hf_sort);
+                if p == Page::HfBundles {
+                    self.hf.refresh_tracked(&PathBuf::from(&self.prefs.models_dir));
+                    if !self.hf_loaded {
+                        self.hf_loaded = true;
+                        self.hf.search(self.hf_query.clone(), &self.hf_sort);
+                    }
                 }
                 if matches!(p, Page::ModelsProfiles | Page::Editors | Page::BuildSettings) {
                     self.refresh_profiles_and_backups();
@@ -1765,10 +1815,11 @@ impl StrataUiApp {
                                     .filter(|e| e.installed)
                                     .map(|e| e.id)
                                     .collect();
+                                let root = self.root_path();
                                 let mut ok_n = 0usize;
                                 let mut errs = Vec::new();
                                 for id in targets {
-                                    match configure_editor(id, &sync_models, &self.prefs.server_url) {
+                                    match configure_editor(id, &sync_models, &self.prefs.server_url, Some(&root)) {
                                         Ok(_) => ok_n += 1,
                                         Err(e) => errs.push(format!("{}: {e}", id.title())),
                                     }
@@ -1864,7 +1915,8 @@ impl StrataUiApp {
                                             "Configure Strata"
                                         };
                                         if pill_button(ui, btn_lbl, pal.accent, !in_sync && ed.installed, pal).clicked() {
-                                            match configure_editor(ed.id, &sync_models, &self.prefs.server_url) {
+                                            let root = self.root_path();
+                                            match configure_editor(ed.id, &sync_models, &self.prefs.server_url, Some(&root)) {
                                                 Ok(msg) => {
                                                     self.rescan_editors();
                                                     self.notify(msg, pal.accent);
@@ -1876,15 +1928,57 @@ impl StrataUiApp {
                                     if ed.configured
                                         && ui
                                             .small_button(RichText::new("Remove Strata").color(pal.danger))
-                                            .on_hover_text("Remove ONLY Strata's own section/extension (leaves all other providers intact)")
+                                            .on_hover_text("Remove ONLY Strata's own section/extension/row (leaves all other providers intact)")
                                             .clicked()
                                     {
-                                        match remove_editor_strata(ed.id) {
+                                        let root = self.root_path();
+                                        match remove_editor_strata(ed.id, &self.prefs.server_url, Some(&root)) {
                                             Ok(msg) => {
                                                 self.rescan_editors();
                                                 self.notify(msg, pal.warn);
                                             }
                                             Err(e) => self.notify(e, pal.danger),
+                                        }
+                                    }
+                                    if let Some(ref web) = ed.web_url {
+                                        if ui
+                                            .small_button(RichText::new("Open Studio UI ↗").color(pal.info))
+                                            .on_hover_text(format!("Open {web} in your browser"))
+                                            .clicked()
+                                        {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(web.clone()));
+                                        }
+                                    }
+                                    if ed.id == EditorId::VsCodium {
+                                        if let Some(ref cli) = ed.codium_cli {
+                                            if !ed.codium_has_continue
+                                                && ui
+                                                    .small_button("Install Continue")
+                                                    .on_hover_text("Install Continue.continue from Open VSX via codium CLI")
+                                                    .clicked()
+                                            {
+                                                match install_codium_extension(cli, "Continue.continue") {
+                                                    Ok(msg) => {
+                                                        self.rescan_editors();
+                                                        self.notify(msg, pal.accent);
+                                                    }
+                                                    Err(e) => self.notify(e, pal.danger),
+                                                }
+                                            }
+                                            if !ed.codium_has_opencode
+                                                && ui
+                                                    .small_button("Install OpenCode Chat")
+                                                    .on_hover_text("Install OpenCode Chat from Open VSX via codium CLI")
+                                                    .clicked()
+                                            {
+                                                match install_codium_extension(cli, "kwickramasekara.opencode-chat-unofficial") {
+                                                    Ok(msg) => {
+                                                        self.rescan_editors();
+                                                        self.notify(msg, pal.accent);
+                                                    }
+                                                    Err(e) => self.notify(e, pal.danger),
+                                                }
+                                            }
                                         }
                                     }
                                     let preview_open = self.preview_editor == Some(ed.id);
@@ -1908,6 +2002,15 @@ impl StrataUiApp {
                                     .color(pal.ink_muted),
                             );
                             ui.label(RichText::new(ed.id.isolation_note()).size(11.0).color(pal.ink_soft));
+
+                            if let Some(ref warn_txt) = ed.warning {
+                                ui.label(
+                                    RichText::new(format!("Warning: {warn_txt}"))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.warn),
+                                );
+                            }
 
                             if ed.configured {
                                 let url_str = ed.configured_url.as_deref().unwrap_or("-");
@@ -1938,6 +2041,10 @@ impl StrataUiApp {
                                 if let Some(cmd) = &ed.launch_cmd {
                                     ui.label(RichText::new(format!("Run: {cmd}")).monospace().size(10.5).color(pal.info));
                                 }
+                                if let Some(note) = &ed.setup_note {
+                                    ui.label(RichText::new(format!("Note: {note}")).size(11.0).color(pal.info));
+                                }
+                            } else if ed.installed && ed.id == EditorId::VsCodium && !ed.codium_has_opencode && !ed.codium_has_continue {
                                 if let Some(note) = &ed.setup_note {
                                     ui.label(RichText::new(format!("Note: {note}")).size(11.0).color(pal.info));
                                 }
@@ -2067,7 +2174,7 @@ impl StrataUiApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Search HF:").strong().color(pal.ink_soft));
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.hf_query).desired_width(220.0));
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.hf_query).desired_width(205.0));
             egui::ComboBox::from_id_salt("st_hf_sort")
                 .selected_text(&self.hf_sort)
                 .width(105.0)
@@ -2095,93 +2202,909 @@ impl StrataUiApp {
             }
         });
 
-        ui.add_space(6.0);
-
-        ui.columns(2, |cols| {
-            cols[0].group(|ui| {
-                ui.label(RichText::new("REPOSITORIES").monospace().size(11.0).strong().color(pal.ink_muted));
-                ui.add_space(4.0);
-                let repos = self.hf.repos.lock().unwrap().clone();
-                let selected = self.hf.selected_repo.lock().unwrap().clone();
-                egui::ScrollArea::vertical().id_salt("st_hf_repos").show(ui, |ui| {
-                    for r in &repos {
-                        let sel = selected.as_deref() == Some(r.id.as_str());
-                        if ui
-                            .selectable_label(
-                                sel,
-                                RichText::new(format!("{}   ↓{} ♥{}", r.id, r.downloads, r.likes))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(if sel { pal.accent } else { pal.ink }),
-                            )
-                            .clicked()
-                        {
-                            self.bundle_profile_slug = r.id.split('/').next_back().unwrap_or("custom").to_ascii_lowercase();
-                            self.hf.inspect_repo(r.id.clone());
-                        }
-                    }
-                });
-            });
-
-            cols[1].group(|ui| {
-                let sel_name = self.hf.selected_repo.lock().unwrap().clone().unwrap_or_else(|| "Select a repository".into());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("MULTI-FILE BUNDLE · {sel_name}")).monospace().size(11.0).strong().color(pal.ink_muted));
-                    if self.hf.inspecting.load(Ordering::SeqCst) {
-                        ui.spinner();
-                    }
-                });
-                ui.add_space(4.0);
-
-                let mut total_sel_bytes: u64 = 0;
-                let mut selected_files = Vec::new();
+        // Hardware Memory Fit Bar + Only-Fits Filter
+        let mem_prof = self.sys_mem.lock().unwrap().clone();
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            status_pill(ui, &format!("Machine: {}", mem_prof.summary_label()), pal.info);
+            ui.checkbox(
+                &mut self.hf_only_fits,
+                RichText::new("Only show models that fit").size(11.5).color(pal.ink_soft),
+            )
+            .on_hover_text("Hide repositories estimated as TOO LARGE for your VRAM + RAM (or shared iGPU RAM)");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Scan Disk")
+                    .on_hover_text("Rescan models folder for incomplete .part or finished downloads")
+                    .clicked()
                 {
-                    let mut files = self.hf.repo_files.lock().unwrap();
-                    egui::ScrollArea::vertical().id_salt("st_hf_files").max_height(260.0).show(ui, |ui| {
-                        if files.is_empty() {
-                            ui.label(RichText::new("Select a repository to view .strata & .gguf bundle files.").color(pal.ink_muted));
-                        }
-                        for f in files.iter_mut() {
-                            let gib = f.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                            let role_col = match f.role {
-                                BundleRole::Main => pal.accent,
-                                BundleRole::Ple => pal.info,
-                                BundleRole::Mtp => pal.warn,
-                                BundleRole::Vision => pal.ink_soft,
-                            };
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut f.selected, "");
-                                ui.label(RichText::new(format!("[{}]", f.role.label())).monospace().size(10.5).strong().color(role_col));
-                                ui.label(RichText::new(&f.filename).monospace().size(11.0).color(pal.ink));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("{gib:.2} GiB")).monospace().size(11.0).color(pal.ink_muted));
-                                });
-                            });
-                            if f.selected {
-                                total_sel_bytes += f.size_bytes;
-                                selected_files.push(f.clone());
-                            }
-                        }
-                    });
+                    self.hf.refresh_tracked(&PathBuf::from(&self.prefs.models_dir));
                 }
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Profile slug:");
-                    ui.add(egui::TextEdit::singleline(&mut self.bundle_profile_slug).desired_width(170.0));
-                    let sel_g = total_sel_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                    ui.label(RichText::new(format!("{} file(s) · {sel_g:.2} GiB", selected_files.len())).monospace().size(11.0).color(pal.ink_muted));
-                });
-                ui.add_space(4.0);
-                ui.add_enabled_ui(!dl.active && !selected_files.is_empty(), |ui| {
-                    if pill_button(ui, "Download Selected Bundle (SHA-256 Verified)", pal.accent, true, pal).clicked() {
-                        let dest = PathBuf::from(&self.prefs.models_dir).join(&self.bundle_profile_slug);
-                        let tok = if self.prefs.hf_token.trim().is_empty() { None } else { Some(self.prefs.hf_token.clone()) };
-                        self.hf.start_bundle_download(selected_files, dest, tok);
-                    }
-                });
             });
         });
+
+        // Persistent Incomplete Downloads Tracker Panel (persisted across launches in hf-downloads.json + .part scan)
+        let incomplete_items: Vec<hf::TrackedDownload> = self
+            .hf
+            .tracked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| matches!(t.status, TrackedStatus::Incomplete | TrackedStatus::Failed))
+            .cloned()
+            .collect();
+        if !incomplete_items.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(pal.warn.r(), pal.warn.g(), pal.warn.b(), 20))
+                .stroke(Stroke::new(1.0_f32, pal.warn))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "INCOMPLETE DOWNLOADS ({}) — RESUMABLE",
+                                incomplete_items.len()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(pal.warn),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let models_dir = PathBuf::from(&self.prefs.models_dir);
+                    let tok_opt = if self.prefs.hf_token.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.prefs.hf_token.clone())
+                    };
+                    for item in &incomplete_items {
+                        let done_g = item.downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let prog_txt = if item.expected_bytes > 0 {
+                            let tot_g = item.expected_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                            let pct = item.progress_frac().unwrap_or(0.0) * 100.0;
+                            format!("{done_g:.2} / {tot_g:.2} GiB ({pct:.0}%)")
+                        } else {
+                            format!("{done_g:.2} GiB (.part)")
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("[{}]", item.role.label()))
+                                    .monospace()
+                                    .size(10.5)
+                                    .strong()
+                                    .color(pal.warn),
+                            );
+                            let display_name = if item.repo_id.is_empty() {
+                                item.filename.clone()
+                            } else {
+                                format!("{} / {}", item.repo_id, item.leaf_name())
+                            };
+                            ui.label(RichText::new(&display_name).monospace().size(11.0).color(pal.ink));
+                            ui.label(RichText::new(&prog_txt).monospace().size(10.5).color(pal.ink_soft));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button(RichText::new("Discard").color(pal.danger))
+                                    .on_hover_text("Delete partial .part file and remove from tracker")
+                                    .clicked()
+                                {
+                                    self.hf.discard_tracked_download(item, &models_dir);
+                                    self.notify(format!("Discarded incomplete {}", item.leaf_name()), pal.warn);
+                                }
+                                if !item.repo_id.is_empty() && ui.small_button("Inspect").clicked() {
+                                    self.bundle_profile_slug = item
+                                        .repo_id
+                                        .split('/')
+                                        .next_back()
+                                        .unwrap_or("custom")
+                                        .to_ascii_lowercase();
+                                    self.hf.inspect_repo(item.repo_id.clone(), tok_opt.clone());
+                                }
+                                if item.can_resume() {
+                                    ui.add_enabled_ui(!dl.active, |ui| {
+                                        if pill_button(ui, "Resume", pal.accent, true, pal).clicked() {
+                                            self.hf.resume_tracked_download(
+                                                item,
+                                                models_dir.clone(),
+                                                tok_opt.clone(),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                        if let Some(frac) = item.progress_frac() {
+                            draw_capsule_bar(ui, frac, pal.warn, pal, 4.0);
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+        }
+
+        ui.add_space(6.0);
+
+        let avail_w = ui.available_width().max(480.0);
+        let avail_h = ui.available_height().max(260.0);
+        if avail_w < 780.0 {
+            let half_h = ((avail_h - 8.0) * 0.5).max(160.0);
+            self.render_hf_repos_card(ui, avail_w, half_h, &mem_prof, pal);
+            ui.add_space(8.0);
+            self.render_hf_right_card(ui, avail_w, half_h, dl.active, &mem_prof, pal);
+        } else {
+            let gap = 10.0;
+            let left_w = ((avail_w - gap) * 0.43).max(240.0);
+            let right_w = (avail_w - gap - left_w).max(320.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                self.render_hf_repos_card(ui, left_w, avail_h, &mem_prof, pal);
+                self.render_hf_right_card(ui, right_w, avail_h, dl.active, &mem_prof, pal);
+            });
+        }
+
+        // Optional resizable floating Model Card reader window
+        self.render_hf_card_popout_window(ui.ctx(), pal);
+    }
+
+    fn render_hf_repos_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        height: f32,
+        mem_prof: &SystemMemoryProfile,
+        pal: Palette,
+    ) {
+        let repos = self.hf.repos.lock().unwrap().clone();
+        let selected = self.hf.selected_repo.lock().unwrap().clone();
+        let tracked_snapshot = self.hf.tracked.lock().unwrap().clone();
+        let cache_snapshot = self.hf.repo_cache.lock().unwrap().clone();
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0_f32, pal.line_soft))
+                    .show(ui, |ui| {
+                        let inner_w = (width - 16.0).max(160.0);
+                        let inner_h = (height - 16.0).max(100.0);
+                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                        ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+                        ui.label(
+                            RichText::new(format!("REPOSITORIES ({})", repos.len()))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(pal.ink_muted),
+                        );
+                        ui.add_space(4.0);
+
+                        let list_h = (ui.available_height() - 2.0).max(60.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("st_hf_repos")
+                            .auto_shrink([false, false])
+                            .max_height(list_h)
+                            .show(ui, |ui| {
+                                if repos.is_empty() {
+                                    ui.label(
+                                        RichText::new("Click 'Search' to browse .strata & .gguf repositories.")
+                                            .color(pal.ink_muted),
+                                    );
+                                }
+                                for r in &repos {
+                                    // Compute fit: exact cached LFS sizes if inspected, else fast heuristic
+                                    let fit = if let Some((cached_files, _)) = cache_snapshot.get(&r.id) {
+                                        let gpu_b: u64 = cached_files
+                                            .iter()
+                                            .filter(|f| f.selected && f.role != BundleRole::Ple)
+                                            .map(|f| f.size_bytes)
+                                            .sum();
+                                        let ple_b: u64 = cached_files
+                                            .iter()
+                                            .filter(|f| f.selected && f.role == BundleRole::Ple)
+                                            .map(|f| f.size_bytes)
+                                            .sum();
+                                        if gpu_b + ple_b > 0 {
+                                            assess_bundle_fit(gpu_b, ple_b, mem_prof)
+                                        } else {
+                                            let st_params = r.safetensors.as_ref().and_then(|s| s.total);
+                                            estimate_repo_fit_heuristic(&r.id, &r.tags, st_params, mem_prof)
+                                        }
+                                    } else {
+                                        let st_params = r.safetensors.as_ref().and_then(|s| s.total);
+                                        estimate_repo_fit_heuristic(&r.id, &r.tags, st_params, mem_prof)
+                                    };
+
+                                    if self.hf_only_fits && fit.tier == FitTier::TooLarge {
+                                        continue;
+                                    }
+
+                                    let has_incomplete = tracked_snapshot.iter().any(|t| {
+                                        t.repo_id.eq_ignore_ascii_case(&r.id)
+                                            && matches!(t.status, TrackedStatus::Incomplete | TrackedStatus::Failed)
+                                    });
+                                    let has_complete = !has_incomplete
+                                        && tracked_snapshot.iter().any(|t| {
+                                            t.repo_id.eq_ignore_ascii_case(&r.id)
+                                                && t.status == TrackedStatus::Complete
+                                        });
+
+                                    let sel = selected.as_deref() == Some(r.id.as_str());
+                                    let row_fill = if sel { pal.accent_tint } else { Color32::TRANSPARENT };
+                                    let fit_col = fit_tier_color(fit.tier, pal);
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(row_fill)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(egui::Margin::symmetric(6, 3))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("↓{} ♥{}", r.downloads, r.likes))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(pal.ink_muted),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    if fit.tier != FitTier::Unknown {
+                                                        ui.label(
+                                                            RichText::new(format!("[{}]", fit.tier.short_label()))
+                                                                .monospace()
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(fit_col),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                    }
+                                                    if has_incomplete {
+                                                        ui.label(
+                                                            RichText::new("[INCOMPLETE]")
+                                                                .monospace()
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(pal.warn),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                    } else if has_complete {
+                                                        ui.label(
+                                                            RichText::new("[LOCAL]")
+                                                                .monospace()
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(pal.accent_text),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                    }
+                                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&r.id)
+                                                                    .monospace()
+                                                                    .size(11.5)
+                                                                    .color(if sel { pal.accent_text } else { pal.ink }),
+                                                            )
+                                                            .truncate()
+                                                            .selectable(false),
+                                                        );
+                                                    });
+                                                });
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if frame_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let updated = r.last_modified.split('T').next().unwrap_or("");
+                                    let mut hover_tip = format!("{}", r.id);
+                                    if !updated.is_empty() {
+                                        hover_tip.push_str(&format!("\nUpdated: {updated} · ↓{} · ♥{}", r.downloads, r.likes));
+                                    }
+                                    hover_tip.push_str(&format!("\nFit ({}): {}", fit.source, fit.reason));
+                                    if has_incomplete {
+                                        hover_tip.push_str("\nStatus: Incomplete download found on disk — click to inspect or resume.");
+                                    }
+                                    if frame_resp.on_hover_text(hover_tip).clicked() {
+                                        self.bundle_profile_slug = r
+                                            .id
+                                            .split('/')
+                                            .next_back()
+                                            .unwrap_or("custom")
+                                            .to_ascii_lowercase();
+                                        let tok = if self.prefs.hf_token.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.prefs.hf_token.clone())
+                                        };
+                                        self.hf.inspect_repo(r.id.clone(), tok);
+                                    }
+                                }
+                            });
+                    });
+            },
+        );
+    }
+
+    fn render_hf_right_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        height: f32,
+        dl_busy: bool,
+        mem_prof: &SystemMemoryProfile,
+        pal: Palette,
+    ) {
+        let sel_repo = self.hf.selected_repo.lock().unwrap().clone();
+        let sel_name = sel_repo.as_deref().unwrap_or("Select a repository");
+        let file_count = self.hf.repo_files.lock().unwrap().len();
+        let card = self.hf.repo_card.lock().unwrap().clone();
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0_f32, pal.line_soft))
+                    .show(ui, |ui| {
+                        let inner_w = (width - 16.0).max(160.0);
+                        let inner_h = (height - 16.0).max(140.0);
+                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                        ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+                        // Header: Files | Model Card toggle + Expand pop-out + Open on HF link
+                        let compact = inner_w < 520.0;
+                        let inspecting = self.hf.inspecting.load(Ordering::SeqCst);
+                        let readme_loading = card.as_ref().map(|c| c.readme_loading).unwrap_or(false);
+                        let row_h = ui.spacing().interact_size.y.max(22.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), row_h),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if let Some(ref repo_id) = sel_repo {
+                                    let repo_url = hf_repo_url(repo_id);
+                                    let hf_lbl = if compact { "HF ↗" } else { "Open on HF ↗" };
+                                    if ui
+                                        .link(RichText::new(hf_lbl).monospace().size(11.0).color(pal.info))
+                                        .on_hover_text(format!("Open {repo_url} in your browser"))
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(repo_url));
+                                    }
+
+                                    ui.add_space(6.0);
+                                    let expand_lbl = if compact { "Pop" } else { "Expand" };
+                                    let expand_col = if self.hf_card_popout_open {
+                                        pal.accent_text
+                                    } else {
+                                        pal.ink_soft
+                                    };
+                                    if ui
+                                        .small_button(RichText::new(expand_lbl).monospace().size(10.5).color(expand_col))
+                                        .on_hover_text("Open Model Card in a separate resizable reader window")
+                                        .clicked()
+                                    {
+                                        self.hf_card_popout_open = !self.hf_card_popout_open;
+                                    }
+
+                                    ui.add_space(4.0);
+                                    let card_active = self.hf_right_view == HfRightView::ModelCard;
+                                    let card_lbl = if compact { "Card" } else { "Model Card" };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(card_lbl)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if card_active { pal.accent_text } else { pal.ink_soft }),
+                                            )
+                                            .fill(if card_active { pal.accent_tint } else { Color32::TRANSPARENT })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if card_active { pal.accent } else { pal.line },
+                                            )),
+                                        )
+                                        .on_hover_text("View repository README / Model Card inline")
+                                        .clicked()
+                                    {
+                                        self.hf_right_view = HfRightView::ModelCard;
+                                    }
+
+                                    let files_active = self.hf_right_view == HfRightView::Files;
+                                    let files_lbl = format!("Files ({file_count})");
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(files_lbl)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if files_active { pal.accent_text } else { pal.ink_soft }),
+                                            )
+                                            .fill(if files_active { pal.accent_tint } else { Color32::TRANSPARENT })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if files_active { pal.accent } else { pal.line },
+                                            )),
+                                        )
+                                        .on_hover_text("View downloadable .strata / .gguf bundle files")
+                                        .clicked()
+                                    {
+                                        self.hf_right_view = HfRightView::Files;
+                                    }
+                                    ui.add_space(6.0);
+                                }
+
+                                let rem_w = ui.available_width().max(0.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(rem_w, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let prefix = match self.hf_right_view {
+                                            HfRightView::Files => "BUNDLE FILES",
+                                            HfRightView::ModelCard => "MODEL CARD",
+                                        };
+                                        let title = if sel_repo.is_some() {
+                                            format!("{prefix} · {sel_name}")
+                                        } else {
+                                            format!("{prefix} · Select a repository")
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&title)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(pal.ink_muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(sel_name);
+                                        if inspecting
+                                            || (self.hf_right_view == HfRightView::ModelCard && readme_loading)
+                                        {
+                                            ui.spinner();
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                        ui.add_space(4.0);
+
+                        if self.hf_right_view == HfRightView::ModelCard {
+                            let card_h = (ui.available_height() - 2.0).max(80.0);
+                            self.render_hf_model_card_pane(
+                                ui,
+                                sel_repo.as_deref(),
+                                card.as_ref(),
+                                card_h,
+                                "inline_card",
+                                pal,
+                            );
+                        } else {
+                            let footer_h = 78.0;
+                            let files_h = (ui.available_height() - footer_h).max(80.0);
+                            let dest_dir = PathBuf::from(&self.prefs.models_dir).join(&self.bundle_profile_slug);
+                            let mut total_sel_bytes: u64 = 0;
+                            let mut sel_gpu_bytes: u64 = 0;
+                            let mut sel_ple_bytes: u64 = 0;
+                            let mut sel_has_incomplete = false;
+                            let mut selected_files = Vec::new();
+                            {
+                                let mut files = self.hf.repo_files.lock().unwrap();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("st_hf_files")
+                                    .auto_shrink([false, false])
+                                    .max_height(files_h)
+                                    .show(ui, |ui| {
+                                        if files.is_empty() {
+                                            let msg = if sel_repo.is_some() {
+                                                "No .strata or .gguf files found in this repository."
+                                            } else {
+                                                "Select a repository on the left to view .strata & .gguf bundle files."
+                                            };
+                                            ui.label(RichText::new(msg).color(pal.ink_muted));
+                                        }
+                                        for f in files.iter_mut() {
+                                            let gib = f.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                                            let role_col = match f.role {
+                                                BundleRole::Main => pal.accent,
+                                                BundleRole::Ple => pal.info,
+                                                BundleRole::Mtp => pal.warn,
+                                                BundleRole::Vision => pal.ink_soft,
+                                            };
+                                            let disk_st = file_disk_status(&dest_dir, &f.filename, f.size_bytes);
+                                            let file_fit = assess_file_fit(f.size_bytes, f.role == BundleRole::Ple, mem_prof);
+                                            ui.horizontal(|ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("{gib:.2} GiB"))
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(pal.ink_muted),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    if file_fit.tier != FitTier::Unknown {
+                                                        ui.label(
+                                                            RichText::new(format!("[{}]", file_fit.tier.short_label()))
+                                                                .monospace()
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(fit_tier_color(file_fit.tier, pal)),
+                                                        )
+                                                        .on_hover_text(&file_fit.reason);
+                                                        ui.add_space(4.0);
+                                                    }
+                                                    match disk_st {
+                                                        FileDiskStatus::Complete { .. } => {
+                                                            ui.label(
+                                                                RichText::new("[COMPLETE]")
+                                                                    .monospace()
+                                                                    .size(10.0)
+                                                                    .strong()
+                                                                    .color(pal.accent_text),
+                                                            );
+                                                            ui.add_space(4.0);
+                                                        }
+                                                        FileDiskStatus::Incomplete { downloaded, expected } => {
+                                                            let pct = if expected > 0 {
+                                                                ((downloaded as f64 / expected as f64) * 100.0).clamp(0.0, 100.0)
+                                                            } else {
+                                                                0.0
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(format!("[INCOMPLETE {pct:.0}%]"))
+                                                                    .monospace()
+                                                                    .size(10.0)
+                                                                    .strong()
+                                                                    .color(pal.warn),
+                                                            )
+                                                            .on_hover_text("Partial file detected on disk — click Resume / Download to finish");
+                                                            ui.add_space(4.0);
+                                                        }
+                                                        FileDiskStatus::NotDownloaded => {}
+                                                    }
+                                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                        ui.checkbox(&mut f.selected, "");
+                                                        ui.label(
+                                                            RichText::new(format!("[{}]", f.role.label()))
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .strong()
+                                                                .color(role_col),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&f.filename)
+                                                                    .monospace()
+                                                                    .size(11.0)
+                                                                    .color(pal.ink),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&f.filename);
+                                                    });
+                                                });
+                                            });
+                                            if f.selected {
+                                                total_sel_bytes += f.size_bytes;
+                                                if f.role == BundleRole::Ple {
+                                                    sel_ple_bytes += f.size_bytes;
+                                                } else {
+                                                    sel_gpu_bytes += f.size_bytes;
+                                                }
+                                                if matches!(disk_st, FileDiskStatus::Incomplete { .. }) {
+                                                    sel_has_incomplete = true;
+                                                }
+                                                selected_files.push(f.clone());
+                                            }
+                                        }
+                                    });
+                            }
+
+                            let bundle_fit = assess_bundle_fit(sel_gpu_bytes, sel_ple_bytes, mem_prof);
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Profile slug:");
+                                ui.add(egui::TextEdit::singleline(&mut self.bundle_profile_slug).desired_width(155.0));
+                                let sel_g = total_sel_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                                ui.label(
+                                    RichText::new(format!("{} file(s) · {sel_g:.2} GiB", selected_files.len()))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.ink_muted),
+                                );
+                                if bundle_fit.tier != FitTier::Unknown {
+                                    ui.label(
+                                        RichText::new(format!("[{}]", bundle_fit.tier.short_label()))
+                                            .monospace()
+                                            .size(10.5)
+                                            .strong()
+                                            .color(fit_tier_color(bundle_fit.tier, pal)),
+                                    )
+                                    .on_hover_text(&bundle_fit.reason);
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let dl_btn_lbl = if sel_has_incomplete {
+                                "Resume / Download Selected Bundle (SHA-256 Verified)"
+                            } else {
+                                "Download Selected Bundle (SHA-256 Verified)"
+                            };
+                            ui.add_enabled_ui(!dl_busy && !selected_files.is_empty(), |ui| {
+                                if pill_button(ui, dl_btn_lbl, pal.accent, true, pal).clicked() {
+                                    let models_root = PathBuf::from(&self.prefs.models_dir);
+                                    let dest = models_root.join(&self.bundle_profile_slug);
+                                    let tok = if self.prefs.hf_token.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(self.prefs.hf_token.clone())
+                                    };
+                                    self.hf.start_bundle_download(selected_files, dest, models_root, tok);
+                                }
+                            });
+                        }
+                    });
+            },
+        );
+    }
+
+    fn render_hf_model_card_meta_strip(&mut self, ui: &mut egui::Ui, card: &HfModelCard, pal: Palette) {
+        let meta = &card.meta;
+        let has_any = meta.base_model.is_some()
+            || meta.license.is_some()
+            || meta.quantized_by.is_some()
+            || meta.last_modified.is_some()
+            || meta.gated;
+
+        egui::Frame::new()
+            .fill(pal.surface_2)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .corner_radius(CornerRadius::same(6))
+            .stroke(Stroke::new(1.0_f32, pal.line_soft))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_width(ui.available_width());
+                    if meta.gated {
+                        ui.label(
+                            RichText::new("GATED")
+                                .monospace()
+                                .size(10.0)
+                                .strong()
+                                .color(pal.warn),
+                        )
+                        .on_hover_text("Requires accepting terms on Hugging Face and setting an HF Token in Build & Settings -> Preferences");
+                    }
+                    if let Some(ref base) = meta.base_model {
+                        ui.label(RichText::new("Base:").monospace().size(10.5).color(pal.ink_muted));
+                        if base.contains('/') {
+                            let base_url = hf_repo_url(base);
+                            if ui
+                                .link(RichText::new(base).monospace().size(10.5).color(pal.info))
+                                .on_hover_text(format!("Open base model {base_url}"))
+                                .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(base_url));
+                            }
+                        } else {
+                            ui.label(RichText::new(base).monospace().size(10.5).color(pal.ink_soft));
+                        }
+                    }
+                    if let Some(ref lic) = meta.license {
+                        ui.label(RichText::new(format!("· {lic}")).monospace().size(10.5).color(pal.ink_soft));
+                    }
+                    if let Some(ref qby) = meta.quantized_by {
+                        ui.label(RichText::new(format!("· by {qby}")).monospace().size(10.5).color(pal.ink_muted));
+                    }
+                    if let Some(ref upd) = meta.last_modified {
+                        ui.label(RichText::new(format!("· {upd}")).monospace().size(10.5).color(pal.ink_muted));
+                    }
+                    if !has_any {
+                        ui.label(
+                            RichText::new(format!("↓{} · ♥{}", meta.downloads, meta.likes))
+                                .monospace()
+                                .size(10.5)
+                                .color(pal.ink_muted),
+                        );
+                    }
+                    if let Some(hint_txt) = card
+                        .readme_markdown
+                        .as_deref()
+                        .and_then(extract_readme_memory_hints)
+                        .and_then(|h| h.summary())
+                    {
+                        ui.label(RichText::new(format!("· {hint_txt}")).monospace().size(10.5).color(pal.info));
+                    }
+                    ui.label(RichText::new("|").monospace().size(10.0).color(pal.line));
+                    ui.checkbox(
+                        &mut self.hf_card_show_raw,
+                        RichText::new("Raw").monospace().size(10.0).color(pal.ink_muted),
+                    )
+                    .on_hover_text("Toggle between formatted Markdown and raw README.md source");
+                });
+            });
+    }
+
+    fn render_hf_model_card_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel_repo: Option<&str>,
+        card: Option<&HfModelCard>,
+        max_h: f32,
+        id_prefix: &str,
+        pal: Palette,
+    ) {
+        let Some(repo_id) = sel_repo else {
+            ui.allocate_ui(Vec2::new(ui.available_width(), max_h), |ui| {
+                ui.label(
+                    RichText::new("Select a repository on the left to read its Hugging Face model card.")
+                        .color(pal.ink_muted),
+                );
+            });
+            return;
+        };
+
+        let mut scroll_h = max_h;
+        if let Some(c) = card {
+            let before_y = ui.cursor().top();
+            self.render_hf_model_card_meta_strip(ui, c, pal);
+            ui.add_space(4.0);
+            let used = (ui.cursor().top() - before_y).max(0.0);
+            scroll_h = (max_h - used).max(48.0);
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt(format!("{id_prefix}_scroll"))
+            .auto_shrink([false, false])
+            .max_height(scroll_h)
+            .show(ui, |ui| {
+                self.render_hf_model_card_content(ui, repo_id, card, id_prefix, pal);
+            });
+    }
+
+    fn render_hf_model_card_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        repo_id: &str,
+        card: Option<&HfModelCard>,
+        id_prefix: &str,
+        pal: Palette,
+    ) {
+        let Some(c) = card else {
+            ui.label(RichText::new("Loading model card...").color(pal.ink_muted));
+            return;
+        };
+
+        if c.readme_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Fetching README.md from Hugging Face...").color(pal.ink_muted));
+            });
+            return;
+        }
+
+        if let Some(ref err) = c.readme_error {
+            ui.label(
+                RichText::new(format!("Could not load model card: {err}"))
+                    .monospace()
+                    .size(11.0)
+                    .color(pal.danger),
+            );
+            let repo_url = hf_repo_url(repo_id);
+            if ui
+                .link(
+                    RichText::new(format!("View directly on Hugging Face: {repo_url} ↗"))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.info),
+                )
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(repo_url));
+            }
+            return;
+        }
+
+        match c.readme_markdown.as_deref() {
+            Some(md) if !md.trim().is_empty() => {
+                if self.hf_card_show_raw {
+                    let mut raw_slice: &str = md;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut raw_slice)
+                            .font(FontId::monospace(11.0))
+                            .desired_width(ui.available_width()),
+                    );
+                } else {
+                    render_markdown(ui, md, repo_id, id_prefix, &mut self.hf_card_copied_code, pal);
+                }
+            }
+            _ => {
+                ui.label(
+                    RichText::new("This repository does not publish a README.md model card.")
+                        .color(pal.ink_muted),
+                );
+                let repo_url = hf_repo_url(repo_id);
+                if ui
+                    .link(
+                        RichText::new("Open repository on Hugging Face ↗")
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.info),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(repo_url));
+                }
+            }
+        }
+    }
+
+    fn render_hf_card_popout_window(&mut self, ctx: &egui::Context, pal: Palette) {
+        if !self.hf_card_popout_open {
+            return;
+        }
+        let sel_repo = self.hf.selected_repo.lock().unwrap().clone();
+        let Some(repo_id) = sel_repo else {
+            self.hf_card_popout_open = false;
+            return;
+        };
+        let card = self.hf.repo_card.lock().unwrap().clone();
+        let repo_url = hf_repo_url(&repo_id);
+
+        let mut open = self.hf_card_popout_open;
+        egui::Window::new(format!("Model Card · {repo_id}"))
+            .id(egui::Id::new("hf_model_card_popout_win"))
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([760.0, 560.0])
+            .min_size([420.0, 300.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0_f32, pal.line)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&repo_id).monospace().size(12.0).strong().color(pal.ink));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .link(RichText::new("Open on Hugging Face ↗").monospace().size(11.5).color(pal.accent_text))
+                            .on_hover_text(&repo_url)
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(repo_url.clone()));
+                        }
+                        if ui
+                            .small_button(RichText::new("Copy URL").monospace().size(10.5).color(pal.ink_soft))
+                            .clicked()
+                        {
+                            ctx.copy_text(repo_url.clone());
+                            self.notify("Copied Hugging Face repository URL.", pal.accent);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                if let Some(ref c) = card {
+                    self.render_hf_model_card_meta_strip(ui, c, pal);
+                    ui.add_space(6.0);
+                }
+
+                let avail_h = ui.available_height().max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("hf_popout_card_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(avail_h)
+                    .show(ui, |ui| {
+                        self.render_hf_model_card_content(ui, &repo_id, card.as_ref(), "popout_card", pal);
+                    });
+            });
+        self.hf_card_popout_open = open;
     }
 
     fn render_build_settings_page(&mut self, ui: &mut egui::Ui, pal: Palette) {
@@ -2245,6 +3168,14 @@ impl StrataUiApp {
                         &pm_badge,
                         if rep.pkg_manager_available { pal.accent } else { pal.warn },
                     );
+                    if rep.scanned {
+                        let hw_badge = if rep.detected_gpus.is_empty() {
+                            format!("Platform: {}", rep.active_platform.label())
+                        } else {
+                            format!("Platform: {} · {}", rep.active_platform.label(), rep.detected_gpus[0])
+                        };
+                        status_pill(ui, &hw_badge, pal.info);
+                    }
                     if scanning || installing {
                         ui.spinner();
                     }
@@ -2270,19 +3201,47 @@ impl StrataUiApp {
                                         self.root_path(),
                                         missing_req_tasks,
                                         self.prereq_visible_console,
+                                        self.prereq_platform_override,
                                     );
                                 }
                             });
                         }
                         ui.add_enabled_ui(!scanning && !installing, |ui| {
                             if pill_button(ui, "Rescan", pal.info, false, pal).clicked() {
-                                self.prereqs.scan_async(self.root_path());
+                                self.prereqs.scan_async(self.root_path(), self.prereq_platform_override);
                             }
                         });
                     });
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Target platform:").size(11.5).color(pal.ink_soft));
+                    let mut plat_changed = false;
+                    let selected_lbl = if self.prereq_platform_override == PlatformOverride::Auto && rep.scanned {
+                        format!("Auto ({})", rep.detected_platform.label())
+                    } else {
+                        self.prereq_platform_override.label().to_string()
+                    };
+                    egui::ComboBox::from_id_salt("st_prereq_platform")
+                        .selected_text(RichText::new(selected_lbl).monospace().size(11.0))
+                        .width(195.0)
+                        .show_ui(ui, |ui| {
+                            for opt in [
+                                PlatformOverride::Auto,
+                                PlatformOverride::Nvidia,
+                                PlatformOverride::Amd,
+                                PlatformOverride::Intel,
+                                PlatformOverride::Cpu,
+                            ] {
+                                plat_changed |= ui
+                                    .selectable_value(&mut self.prereq_platform_override, opt, opt.label())
+                                    .changed();
+                            }
+                        });
+                    if plat_changed {
+                        self.prereqs.scan_async(self.root_path(), self.prereq_platform_override);
+                    }
+                    ui.add_space(8.0);
                     ui.checkbox(
                         &mut self.prereq_visible_console,
                         RichText::new("Run installers in visible console window (recommended for winget / UAC / brew / sudo)")
@@ -2300,7 +3259,7 @@ impl StrataUiApp {
                 });
                 ui.label(
                     RichText::new(
-                        "Checked automatically on launch. Uses winget on Windows, Homebrew (brew) on macOS, native apt/dnf/pacman/zypper on Linux, and Strata's .venv pip for Python GGUF/PyTorch/TensorFlow converters.",
+                        "Platform-matched on launch: installs only packages relevant to your GPU/CPU (never CUDA on AMD/Intel/CPU; uses lightweight LLVM-MinGW instead of Visual Studio on CPU/AMD/Intel, and minimal headless CLI MSVC components for NVIDIA nvcc).",
                     )
                     .size(11.0)
                     .color(pal.ink_muted),
@@ -2311,7 +3270,7 @@ impl StrataUiApp {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Checking installed compilers, CUDA SDK, Python, and conversion packages...").color(pal.ink_soft));
+                    ui.label(RichText::new("Detecting GPU/CPU platform, compilers, SDKs, Python, and conversion packages...").color(pal.ink_soft));
                 });
                 return;
             }
@@ -2360,6 +3319,7 @@ impl StrataUiApp {
                                                             self.root_path(),
                                                             item.clone(),
                                                             self.prereq_visible_console,
+                                                            self.prereq_platform_override,
                                                         );
                                                     }
                                                 });
@@ -2678,12 +3638,18 @@ impl StrataUiApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Models dir:   ");
-                    ch |= ui.add(egui::TextEdit::singleline(&mut self.prefs.models_dir).desired_width(220.0)).changed();
+                    let mut models_ch = ui
+                        .add(egui::TextEdit::singleline(&mut self.prefs.models_dir).desired_width(220.0))
+                        .changed();
                     if ui.button("Browse").clicked() {
                         if let Some(d) = rfd::FileDialog::new().pick_folder() {
                             self.prefs.models_dir = d.display().to_string();
-                            ch = true;
+                            models_ch = true;
                         }
+                    }
+                    if models_ch {
+                        ch = true;
+                        self.hf.refresh_tracked(&PathBuf::from(&self.prefs.models_dir));
                     }
                 });
                 ui.horizontal(|ui| {
@@ -2940,6 +3906,16 @@ impl eframe::App for StrataUiApp {
         if self.prefs.stop_on_exit && self.proc_mgr.managed_running.load(Ordering::SeqCst) {
             self.proc_mgr.stop_strata(self.server_port());
         }
+    }
+}
+
+fn fit_tier_color(tier: FitTier, pal: Palette) -> Color32 {
+    match tier {
+        FitTier::FitsVram => pal.accent_text,
+        FitTier::HybridRam => pal.info,
+        FitTier::Tight => pal.warn,
+        FitTier::TooLarge => pal.danger,
+        FitTier::Unknown => pal.ink_muted,
     }
 }
 
